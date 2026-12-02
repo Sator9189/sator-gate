@@ -1,0 +1,47 @@
+name: CI
+
+# Actions are pinned to commit hashes: a moved tag can't change what runs here.
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 ./...
+      - name: Race
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./internal/...
+      - name: Extension tests
+        if: runner.os == 'Linux'
+        run: node --test scripts/test-extension.mjs
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then VERSION=ci ./scripts/build-mac.sh
+          elif [ "$RUNNER_OS" = "Windows" ]; then go build -ldflags "-H windowsgui -X main.version=ci" -o sator-gate.exe ./cmd/sator-gate
+          else CGO_ENABLED=0 go build -ldflags "-X main.version=ci" -o sator-gate ./cmd/sator-gate; fi
+      - name: Smoke
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then out="$("./dist/SATOR Gate.app/Contents/MacOS/sator-gate" version)"
+          elif [ "$RUNNER_OS" = "Windows" ]; then out="$(./sator-gate.exe version)"
+          else out="$(./sator-gate version)"; fi
+          echo "$out"
+          echo "$out" | grep -q "sator-gate ci"

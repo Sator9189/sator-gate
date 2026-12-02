@@ -1,0 +1,1319 @@
+package guard
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/procs"
+)
+
+// fakeProcs records what the guard did to each process.
+type fakeProcs struct {
+	procs     []procs.Proc
+	frozen    map[int]bool
+	closed    map[int]bool
+	killed    map[int]bool
+	freezes   map[int]int
+	resumes   map[int]int
+	listErr   error
+	freezeErr error
+	resumeErr error
+	closeErr  error
+	killErr   error
+}
+
+func newFakeProcs(ps ...procs.Proc) *fakeProcs {
+	return &fakeProcs{
+		procs: ps, frozen: map[int]bool{}, closed: map[int]bool{}, killed: map[int]bool{},
+		freezes: map[int]int{}, resumes: map[int]int{},
+	}
+}
+
+func (f *fakeProcs) List() ([]procs.Proc, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.procs, nil
+}
+func (f *fakeProcs) Freeze(p procs.Proc) error {
+	if f.freezeErr != nil {
+		return f.freezeErr
+	}
+	f.frozen[p.PID] = true
+	f.freezes[p.PID]++
+	for i := range f.procs {
+		if f.procs[i].PID == p.PID && f.procs[i].StopKnown {
+			f.procs[i].Stopped = true
+		}
+	}
+	return nil
+}
+func (f *fakeProcs) Resume(p procs.Proc) error {
+	if f.resumeErr != nil {
+		return f.resumeErr
+	}
+	f.frozen[p.PID] = false
+	f.resumes[p.PID]++
+	for i := range f.procs {
+		if f.procs[i].PID == p.PID && f.procs[i].StopKnown {
+			f.procs[i].Stopped = false
+		}
+	}
+	return nil
+}
+func (f *fakeProcs) Close(p procs.Proc) error {
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	f.closed[p.PID] = true
+	f.frozen[p.PID] = false
+	return nil
+}
+func (f *fakeProcs) Kill(p procs.Proc) error {
+	if f.killErr != nil {
+		return f.killErr
+	}
+	f.killed[p.PID] = true
+	return nil
+}
+func (f *fakeProcs) remove(pid int) {
+	for i, p := range f.procs {
+		if p.PID == pid {
+			f.procs = append(f.procs[:i], f.procs[i+1:]...)
+			return
+		}
+	}
+}
+
+var claude = procs.Proc{PID: 100, Name: "Claude", Path: "/Applications/Claude.app/Contents/MacOS/Claude"}
+var other = procs.Proc{PID: 200, Name: "Safari", Path: "/Applications/Safari.app/Contents/MacOS/Safari"}
+
+type harness struct {
+	t       *testing.T
+	g       *Guard
+	p       *fakeProcs
+	now     time.Time
+	fp      string
+	probes  int
+	lastGen uint64
+	cancels int
+	saveErr error
+	saved   *config.Config
+	events  []Event
+}
+
+func newHarness(t *testing.T, allow ...string) *harness {
+	h := &harness{t: t, p: newFakeProcs(claude, other), now: time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), fp: "en0=192.168.0.10,utun6=172.19.0.1"}
+	cfg := config.Default()
+	cfg.Allow.IPs = allow
+	if len(allow) > 0 {
+		cfg.AllowInitialized = true
+	}
+	h.g = New(cfg, Deps{
+		Fingerprint: func() string { return h.fp },
+		StartProbe:  func(gen uint64, _ *config.Config) { h.probes++; h.lastGen = gen },
+		CancelProbe: func() { h.cancels++ },
+		Procs:       h.p,
+		SaveConfig: func(c *config.Config) error {
+			if h.saveErr != nil {
+				return h.saveErr
+			}
+			h.saved = c
+			return nil
+		},
+	})
+	h.g.OnChange(func(_ Snapshot, evs []Event) { h.events = append(h.events, evs...) })
+	return h
+}
+
+func (h *harness) step(d time.Duration) { h.now = h.now.Add(d); h.g.Step(h.now) }
+func (h *harness) probe(ip, cc string) {
+	h.g.HandleProbe(h.now, ProbeResult{IP: ip, Country: cc, Votes: 2})
+}
+func (h *harness) probeFull(r ProbeResult) { h.g.HandleProbe(h.now, r) }
+func (h *harness) offline()                { h.g.HandleProbe(h.now, ProbeResult{Err: errors.New("offline")}) }
+func (h *harness) status() Status          { return h.g.Snapshot(h.now).Status }
+
+func (h *harness) want(s Status) {
+	h.t.Helper()
+	if got := h.status(); got != s {
+		h.t.Fatalf("status = %v, want %v", got, s)
+	}
+}
+
+func (h *harness) had(k EventKind) bool {
+	for _, e := range h.events {
+		if e.Kind == k {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFirstRunAllowsCurrentIP(t *testing.T) {
+	h := newHarness(t)
+	h.step(0)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("apps must stay frozen until the first check")
+	}
+	if h.p.frozen[other.PID] {
+		t.Fatal("unrelated app frozen")
+	}
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("claude still frozen after OK")
+	}
+	if h.saved == nil || len(h.saved.Allow.IPs) != 1 || h.saved.Allow.IPs[0] != "64.137.54.87" {
+		t.Fatalf("first IP not saved to config: %+v", h.saved)
+	}
+	if !h.had(EvAutoAllowed) {
+		t.Fatal("no EvAutoAllowed")
+	}
+}
+
+func TestVPNDropAndReturnWithinGrace(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+
+	// VPN off: the tunnel interface disappears.
+	h.fp = "en0=192.168.0.10"
+	h.step(500 * time.Millisecond)
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("claude not frozen on network change")
+	}
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+	if !h.had(EvFrozen) {
+		t.Fatal("no EvFrozen for a disallowed IP")
+	}
+
+	// VPN back 10 s later: same IP, apps continue.
+	h.fp = "en0=192.168.0.10,utun6=172.19.0.1"
+	h.step(10 * time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	if h.p.frozen[claude.PID] || h.p.closed[claude.PID] {
+		t.Fatal("claude must be resumed, not closed")
+	}
+	if !h.had(EvResumed) {
+		t.Fatal("no EvResumed")
+	}
+}
+
+func TestNetworkBlipWithSameIPIsSilent(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.events = nil
+	h.fp = "en0=192.168.0.11,utun6=172.19.0.1"
+	h.step(500 * time.Millisecond)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	for _, e := range h.events {
+		if e.Notify {
+			t.Fatalf("routine re-check must not notify, got %+v", e)
+		}
+	}
+}
+
+func TestGraceRunsOutThenBlockedThenAutoUnblock(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.g.cfg.NeverClose = false
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.step(time.Second)
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+
+	h.step(21 * time.Second)
+	h.want(Blocked)
+	if !h.p.closed[claude.PID] {
+		t.Fatal("claude not asked to close after grace")
+	}
+	// Still running after close_timeout: force.
+	h.step(6 * time.Second)
+	if !h.p.killed[claude.PID] {
+		t.Fatal("claude not killed after close_timeout")
+	}
+	h.p.remove(claude.PID)
+	h.step(500 * time.Millisecond)
+
+	// Started again while blocked: killed at once.
+	relaunched := procs.Proc{PID: 101, Name: "Claude", Path: claude.Path}
+	h.p.procs = append(h.p.procs, relaunched)
+	h.step(500 * time.Millisecond)
+	if !h.p.killed[101] {
+		t.Fatal("relaunch while blocked not killed")
+	}
+	if !h.had(EvKilledNew) {
+		t.Fatal("no EvKilledNew")
+	}
+	h.p.remove(101)
+
+	h.step(2 * time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	if !h.had(EvUnblocked) {
+		t.Fatal("no EvUnblocked")
+	}
+}
+
+func TestCountryAllowList(t *testing.T) {
+	h := newHarness(t)
+	h.g.cfg.Allow.Countries = []string{"NL"}
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	// The VPN rotated to another NL address: still fine.
+	h.step(time.Second)
+	h.probe("185.10.10.10", "NL")
+	h.want(OK)
+	h.step(time.Second)
+	h.probe("185.10.10.11", "DE")
+	h.want(Suspect)
+	// Unknown country (lookup failed) is not allowed.
+	h.step(time.Second)
+	h.probe("185.10.10.12", "")
+	h.want(Suspect)
+}
+
+func TestOffline(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.step(time.Second)
+	h.offline()
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Offline || !s.Offline {
+		t.Fatalf("snapshot %+v", s)
+	}
+	h.step(time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+}
+
+func TestOfflineIgnoredWhenDisabled(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.g.cfg.BlockWhenOffline = false
+	h.step(0)
+	h.offline()
+	h.want(OK)
+}
+
+func TestAllowCurrentIPFromMenu(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	h.want(Suspect)
+	if !h.g.AllowCurrentIP(h.now) {
+		t.Fatal("AllowCurrentIP returned false")
+	}
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("still frozen")
+	}
+	if len(h.saved.Allow.IPs) != 2 {
+		t.Fatalf("not saved: %v", h.saved.Allow.IPs)
+	}
+}
+
+func TestAllowCountryFromMenu(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	h.g.AllowCurrentCountry(h.now)
+	h.want(OK)
+	if h.saved.Allow.Countries[0] != "DE" {
+		t.Fatal("country not saved")
+	}
+}
+
+func TestPause(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	h.want(Suspect)
+	h.g.Pause(h.now, 15*time.Minute)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("frozen during pause")
+	}
+	// Network changes during the pause do nothing.
+	h.fp = "en0=10.0.0.2"
+	h.step(time.Second)
+	h.probe("5.5.5.5", "DE")
+	h.want(OK)
+	// Pause ends: protection is back.
+	h.step(15 * time.Minute)
+	h.probe("5.5.5.5", "DE")
+	h.want(Suspect)
+}
+
+func TestShutdownResumes(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	h.g.Shutdown()
+	if h.p.frozen[claude.PID] {
+		t.Fatal("left frozen on shutdown")
+	}
+}
+
+func TestToggleApp(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	h.g.ToggleApp(h.now, "claude")
+	if h.p.frozen[claude.PID] {
+		t.Fatal("app removed from protection must be resumed")
+	}
+	h.g.ToggleApp(h.now, "claude")
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("app added back must be frozen while suspect")
+	}
+}
+
+func TestProbeScheduling(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	if h.probes != 1 {
+		t.Fatalf("probes = %d", h.probes)
+	}
+	h.step(time.Second)
+	if h.probes != 1 {
+		t.Fatal("second probe started while the first is running")
+	}
+	h.probe("64.137.54.87", "NL")
+	h.step(3 * time.Second)
+	if h.probes != 1 {
+		t.Fatal("probe before check_interval")
+	}
+	h.step(3 * time.Second)
+	if h.probes != 2 {
+		t.Fatalf("no probe after check_interval, probes = %d", h.probes)
+	}
+	h.probe("64.137.54.87", "NL")
+	h.fp = "changed"
+	h.step(500 * time.Millisecond)
+	if h.probes != 3 {
+		t.Fatal("network change must trigger an immediate probe")
+	}
+}
+
+func TestConfigEditResumesWithNotice(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("5.5.5.5", "DE")
+	c := h.g.cfg.Clone()
+	c.Allow.Countries = []string{"DE"}
+	h.events = nil
+	h.g.SetConfig(h.now, c)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("still frozen")
+	}
+	if !h.had(EvResumed) {
+		t.Fatal("allowing via config.yaml must say the app is running again")
+	}
+}
+
+func TestIPv6Leak(t *testing.T) {
+	h := newHarness(t)
+	h.g.cfg.Allow.Countries = []string{"NL"}
+	h.step(0)
+	// The VPN tunnels IPv4 only; IPv6 goes out directly from Russia.
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, IP6: "2a02:2698:1:2::5", Country6: "RU"})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != IPv6Leak || s.Allowed() {
+		t.Fatalf("reason = %v, allowed = %v", s.Reason, s.Allowed())
+	}
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("not frozen on IPv6 leak")
+	}
+	// IPv6 through the VPN too: fine.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, IP6: "2a0e:1c80:1::7", Country6: "NL"})
+	h.want(OK)
+	// IPv6 check off: the leak is ignored.
+	h.g.cfg.CheckIPv6 = false
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, IP6: "2a02:2698:1:2::5", Country6: "RU"})
+	h.want(OK)
+}
+
+func TestFirstRunAllowsIPv6Network(t *testing.T) {
+	h := newHarness(t)
+	h.step(0)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, IP6: "2a0e:1c80:1:2:aaaa:bbbb:cccc:dddd", Country6: "NL"})
+	h.want(OK)
+	if got := h.saved.Allow.IPs; len(got) != 2 || got[1] != "2a0e:1c80:1:2::/64" {
+		t.Fatalf("allowed = %v", got)
+	}
+	// A new privacy address in the same /64 is still allowed.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, IP6: "2a0e:1c80:1:2:1111:2222:3333:4444"})
+	h.want(OK)
+}
+
+func TestUnconfirmedIP(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	// Only one service answered: not enough to unfreeze.
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 1})
+	h.want(Suspect)
+	if h.g.Snapshot(h.now).Reason != Unconfirmed {
+		t.Fatal("want Unconfirmed")
+	}
+	// Two agree, but a third saw another address: looks like a leak.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, Others: []string{"95.24.1.1"}})
+	h.want(Suspect)
+	h.step(time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	// With a single self-hosted service, one answer is enough.
+	h.g.cfg.IPServices = []string{"https://ip.example.com"}
+	h.step(10 * time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 1})
+	h.want(OK)
+}
+
+var cursor = procs.Proc{PID: 300, Name: "Cursor", Path: "/Applications/Cursor.app/Contents/MacOS/Cursor"}
+
+func TestPerAppRules(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.p.procs = append(h.p.procs, cursor)
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "cursor"}
+	c.AppRules = map[string]config.Allow{"cursor": {Countries: []string{"DE"}}}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(Suspect) // Cursor's own rule doesn't allow NL
+	if h.p.frozen[claude.PID] || !h.p.frozen[cursor.PID] {
+		t.Fatalf("claude frozen=%v cursor frozen=%v", h.p.frozen[claude.PID], h.p.frozen[cursor.PID])
+	}
+	// The VPN moves to Germany: Cursor's rule fits, the shared one doesn't.
+	h.step(time.Second)
+	h.probe("85.10.1.1", "DE")
+	if !h.p.frozen[claude.PID] || h.p.frozen[cursor.PID] {
+		t.Fatal("rules not applied per app")
+	}
+	s := h.g.Snapshot(h.now)
+	if len(s.Groups) != 2 || s.Groups[1].Key != "cursor" || s.Groups[1].Status != OK || s.Groups[0].Status != Suspect {
+		t.Fatalf("groups %+v", s.Groups)
+	}
+	// Removing the rule puts Cursor back under the shared list; nothing stays frozen by accident.
+	c = h.g.cfg.Clone()
+	delete(c.AppRules, "cursor")
+	h.g.SetConfig(h.now, c)
+	if s := h.g.Snapshot(h.now); len(s.Groups) != 1 {
+		t.Fatalf("groups after removing the rule: %d", len(s.Groups))
+	}
+	if !h.p.frozen[cursor.PID] {
+		t.Fatal("cursor must now follow the shared (frozen) state")
+	}
+}
+
+func TestTrustedNetwork(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	// At home, no VPN: Russian IP, but the router is trusted.
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2, NetID: "aa:bb:cc:dd:ee:ff"})
+	h.want(Suspect)
+	if !h.g.TrustCurrentNetwork(h.now, "Дом") {
+		t.Fatal("TrustCurrentNetwork")
+	}
+	h.want(OK)
+	if h.saved.TrustedNetworks[0].Name != "Дом" || h.g.Snapshot(h.now).Network != "Дом" {
+		t.Fatal("not saved")
+	}
+	// Leaving home: another router, same Russian IP - protection is back.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2, NetID: "11:22:33:44:55:66"})
+	h.want(Suspect)
+}
+
+func TestDNSLeak(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	leak := ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, DNS: "95.24.0.53", DNSCountry: "RU"}
+	h.probeFull(leak)
+	h.want(OK) // warn by default: notify, don't freeze
+	if !h.had(EvDNSLeak) || !h.g.Snapshot(h.now).DNSLeak {
+		t.Fatal("no DNS leak warning")
+	}
+	h.events = nil
+	h.step(5 * time.Second)
+	h.probeFull(leak)
+	if h.had(EvDNSLeak) {
+		t.Fatal("warned twice for the same network")
+	}
+	h.g.cfg.DNSCheck = "block"
+	h.step(5 * time.Second)
+	h.probeFull(leak)
+	h.want(Suspect)
+	if h.g.Snapshot(h.now).Reason != DNSLeak {
+		t.Fatal("want DNSLeak")
+	}
+	// DNS through the VPN: fine.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, DNS: "1.1.1.1", DNSCountry: "NL"})
+	h.want(OK)
+}
+
+func TestCounters(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.step(time.Second)
+	h.probe("95.24.1.1", "RU")
+	h.step(time.Second)
+	h.step(time.Second)
+	h.probe("64.137.54.87", "NL")
+	c := h.g.Snapshot(h.now).Counters
+	if c.Freezes != 1 || c.Saves != 1 || c.FrozenSeconds < 1.5 {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRemovingRuleResumesWithNotice(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.p.procs = append(h.p.procs, cursor)
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "cursor"}
+	c.AppRules = map[string]config.Allow{"cursor": {Countries: []string{"DE"}}}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	if !h.p.frozen[cursor.PID] {
+		t.Fatal("cursor should be frozen by its rule")
+	}
+	h.events = nil
+	c = h.g.cfg.Clone()
+	delete(c.AppRules, "cursor")
+	h.g.SetConfig(h.now, c)
+	if h.p.frozen[cursor.PID] || !h.had(EvResumed) {
+		t.Fatalf("cursor frozen=%v, resumed event=%v", h.p.frozen[cursor.PID], h.had(EvResumed))
+	}
+}
+
+// A frozen app quit and its PID went to a new copy of the app: the new one is frozen too.
+func TestReusedPIDIsFrozenAgain(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.fp = "en0=192.168.0.10"
+	h.step(500 * time.Millisecond)
+	h.probe("95.24.1.1", "RU")
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("claude not frozen")
+	}
+	h.p.remove(claude.PID)
+	h.p.frozen[claude.PID] = false
+	fresh := claude
+	fresh.Start = 7
+	h.p.procs = append(h.p.procs, fresh)
+	h.step(500 * time.Millisecond)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("new process with a reused PID was left running")
+	}
+}
+
+func TestNeverCloseStaysFrozen(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.step(time.Second)
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+
+	h.step(30 * time.Second)
+	h.want(Suspect)
+	if h.p.closed[claude.PID] || h.p.killed[claude.PID] {
+		t.Fatal("app must not be closed or killed when never_close is true")
+	}
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("app must remain frozen")
+	}
+
+	h.step(2 * time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("app must resume once allowed IP returns")
+	}
+}
+
+func TestRouteBypass(t *testing.T) {
+	h := newHarness(t)
+	h.g.cfg.Allow.Countries = []string{"US"}
+	h.step(0)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{{Service: "Claude", IP: "95.24.1.1", Country: "RU"}},
+	})
+	h.want(Suspect)
+	s := h.g.Snapshot(h.now)
+	if s.Reason != RouteBypass || !h.p.frozen[claude.PID] {
+		t.Fatalf("expected RouteBypass freeze, got reason=%v frozen=%v", s.Reason, h.p.frozen[claude.PID])
+	}
+
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{{Service: "Claude", IP: "64.49.12.139", Country: "US"}},
+	})
+	h.want(OK)
+
+	h.g.cfg.RouteCheck = false
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{{Service: "Claude", IP: "95.24.1.1", Country: "RU"}},
+	})
+	h.want(OK)
+}
+
+func TestSplitModeAllowsDirectHomeIPAndGuardsAIRoutes(t *testing.T) {
+	h := newHarness(t)
+	h.g.cfg.Allow.Countries = []string{"US"}
+	h.g.cfg.AllowInitialized = true
+	h.g.cfg.SplitMode = true
+	h.step(0)
+
+	// Only 1 of 3 AI routes responded while min_agree=2: must NOT unlock.
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", DirectIP: "120.85.10.1", DirectCountry: "CN", Votes: 1,
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", Error: true},
+			{Service: "Perplexity", Error: true},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed {
+		t.Fatalf("expected Unconfirmed for 1/3 routes when min_agree=2, got %v", s.Reason)
+	}
+
+	// Regular traffic goes direct from China/Russia, while 2/3 AI routes agree on US VPN.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP:            "64.49.12.139",
+		Country:       "US",
+		DirectIP:      "120.85.10.1",
+		DirectCountry: "CN",
+		Votes:         2,
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Perplexity", Error: true},
+		},
+		Intel: IntelInfo{ISP: "Comcast Cable", Risk: "low"},
+	})
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("split_mode must allow running when AI routes meet quorum in allowed country")
+	}
+
+	// If one AI route leaks to CN/RU, split_mode must immediately pause.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP:            "64.49.12.139",
+		Country:       "US",
+		DirectIP:      "120.85.10.1",
+		DirectCountry: "CN",
+		Votes:         2,
+		Others:        []string{"120.85.10.1"},
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "120.85.10.1", Country: "CN"},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != RouteBypass || !h.p.frozen[claude.PID] {
+		t.Fatalf("expected RouteBypass in split_mode, got reason=%v frozen=%v", s.Reason, h.p.frozen[claude.PID])
+	}
+}
+
+func TestRejectedIPDoesNotAutoAllowAgain(t *testing.T) {
+	h := newHarness(t)
+	h.step(0)
+	h.probe("95.24.1.1", "RU")
+	h.want(OK) // first run auto-allowed
+
+	// User clicks "No, not VPN": clears allow list and marks initialized.
+	if err := h.g.Update(h.now, func(c *config.Config) {
+		c.Allow = config.Allow{}
+		c.AllowInitialized = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.want(Suspect)
+
+	// Next probe with the same home IP must NOT re-allow it.
+	h.step(2 * time.Second)
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+	if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() {
+		t.Fatal("rejected home IP was auto-allowed again")
+	}
+}
+
+func TestFirstRunDoesNotAutoAllowUnconfirmed(t *testing.T) {
+	h := newHarness(t)
+	h.step(0)
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 1})
+	h.want(Suspect)
+	if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() {
+		t.Fatal("unconfirmed IP must not be auto-allowed on first run")
+	}
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2, Others: []string{"1.2.3.4"}})
+	h.want(Suspect)
+	if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() {
+		t.Fatal("split/disagreeing IP must not be auto-allowed on first run")
+	}
+}
+
+func TestStaleProbeDroppedAfterNetworkChange(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	gen1 := h.lastGen
+	h.probeFull(ProbeResult{Gen: gen1, IP: "64.137.54.87", Country: "NL", Votes: 2})
+	h.want(OK)
+
+	// Trigger a periodic probe on the allowed network.
+	h.step(6 * time.Second)
+	staleGen := h.lastGen
+
+	// Network drops before staleGen finishes; guard freezes immediately and cancels old probe.
+	h.fp = "en0=192.168.0.10"
+	h.step(100 * time.Millisecond)
+	h.want(Suspect)
+	if h.cancels == 0 {
+		t.Fatal("expected CancelProbe to be called on network change")
+	}
+	newGen := h.lastGen
+	if newGen == staleGen {
+		t.Fatalf("expected new probe generation after network change, still %d", newGen)
+	}
+
+	// Late arrival of the old allowed result must be ignored and MUST NOT resume apps.
+	h.probeFull(ProbeResult{Gen: staleGen, IP: "64.137.54.87", Country: "NL", Votes: 2})
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("stale probe result wrongly resumed protected app")
+	}
+}
+
+func TestAllRoutesFailedBlocksInNormalMode(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	h.step(0)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{
+			{Service: "Claude", Error: true},
+			{Service: "ChatGPT", Error: true},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed {
+		t.Fatalf("expected Unconfirmed when all AI routes fail, got %v", s.Reason)
+	}
+}
+
+func TestProcessErrorsReportedAndResumeRetried(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.p.freezeErr = errors.New("operation not permitted")
+	h.step(0)
+	if s := h.g.Snapshot(h.now); s.EnforceErr == "" {
+		t.Fatal("expected EnforceErr when Freeze fails")
+	}
+
+	// Now Freeze succeeds, then Resume fails once and succeeds on retry.
+	h.p.freezeErr = nil
+	h.step(time.Second)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected app to be frozen")
+	}
+	h.p.resumeErr = errors.New("temporary failure")
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("process must stay tracked as frozen when Resume fails")
+	}
+	if s := h.g.Snapshot(h.now); s.EnforceErr == "" {
+		t.Fatal("expected EnforceErr when Resume fails")
+	}
+	// Clear error and run next Step: Resume must retry and succeed.
+	h.p.resumeErr = nil
+	h.step(time.Second)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("expected failed Resume to be retried on next Step")
+	}
+	if s := h.g.Snapshot(h.now); s.EnforceErr != "" {
+		t.Fatalf("expected EnforceErr cleared after retry, got %q", s.EnforceErr)
+	}
+}
+
+func TestReadOnlyConfigBlocksSaveAndAutoAllow(t *testing.T) {
+	p := newFakeProcs(claude)
+	cfg := config.Default()
+	cfg.AllowInitialized = true
+	saved := false
+	g := New(cfg, Deps{
+		Fingerprint:    func() string { return "en0=1" },
+		StartProbe:     func(uint64, *config.Config) {},
+		Procs:          p,
+		SaveConfig:     func(*config.Config) error { saved = true; return nil },
+		ConfigReadOnly: true,
+	})
+	now := time.Now()
+	g.Step(now)
+	g.HandleProbe(now, ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2})
+	if saved || !g.Snapshot(now).Config.Allow.IsEmpty() {
+		t.Fatal("read-only damaged config must never auto-allow or save")
+	}
+	if err := g.Update(now, func(c *config.Config) { c.NeverClose = false }); err == nil {
+		t.Fatal("Update must fail when ConfigReadOnly is true")
+	}
+	// Repairing config.yaml on disk (loaded via SetConfig) lifts read-only mode.
+	repaired := config.Default()
+	repaired.Allow.IPs = []string{"64.137.54.87"}
+	repaired.AllowInitialized = true
+	g.SetConfig(now, repaired)
+	if g.Snapshot(now).ConfigReadOnly {
+		t.Fatal("SetConfig must clear ConfigReadOnly once valid config is loaded")
+	}
+	if err := g.Update(now, func(c *config.Config) { c.NeverClose = false }); err != nil {
+		t.Fatalf("Update after repair failed: %v", err)
+	}
+}
+
+func TestListCloseKillErrorsAndFrozenAppsSnapshot(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.g.cfg.NeverClose = false
+	h.g.cfg.Grace = config.Duration(5 * time.Second)
+	h.g.cfg.CloseTimeout = config.Duration(2 * time.Second)
+
+	// List failure surfaces EnforceErr.
+	h.p.listErr = errors.New("sysctl failed")
+	h.step(0)
+	if s := h.g.Snapshot(h.now); s.EnforceErr == "" {
+		t.Fatal("expected EnforceErr on List failure")
+	}
+	h.p.listErr = nil
+
+	// Freeze failure: FrozenApps must stay false and EnforceErrApps must record the app.
+	h.p.freezeErr = errors.New("eperm")
+	h.step(time.Second)
+	s := h.g.Snapshot(h.now)
+	if s.FrozenApps["claude"] {
+		t.Fatal("FrozenApps must not report claude as frozen when Freeze failed")
+	}
+	if s.EnforceErrApps["claude"] == "" {
+		t.Fatalf("expected EnforceErrApps[claude], got %+v", s.EnforceErrApps)
+	}
+
+	// Freeze succeeds -> FrozenApps["claude"] == true.
+	h.p.freezeErr = nil
+	h.step(time.Second)
+	s = h.g.Snapshot(h.now)
+	if !s.FrozenApps["claude"] || s.EnforceErr != "" {
+		t.Fatalf("expected claude frozen without error, frozen=%v err=%q", s.FrozenApps["claude"], s.EnforceErr)
+	}
+
+	// Transition to Blocked with Close error -> recorded in EnforceErr.
+	h.probe("95.24.1.1", "RU")
+	h.p.closeErr = errors.New("close denied")
+	h.step(6 * time.Second)
+	h.want(Blocked)
+	// Trigger Kill after CloseTimeout with Kill error -> recorded in EnforceErr.
+	h.p.killErr = errors.New("kill denied")
+	h.step(3 * time.Second)
+	s = h.g.Snapshot(h.now)
+	if s.EnforceErr == "" || s.EnforceErrApps["claude"] == "" {
+		t.Fatalf("expected Kill error recorded, err=%q apps=%+v", s.EnforceErr, s.EnforceErrApps)
+	}
+}
+
+func TestModeSwitchClearsStaleProbeAndHoldsPause(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.g.cfg.RouteCheck = false
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+
+	// Switching to split_mode must clear cached IP/votes from regular IP services
+	// and pause apps until fresh AI route probes confirm the new policy.
+	if err := h.g.Update(h.now, func(c *config.Config) { c.SplitMode = true }); err != nil {
+		t.Fatal(err)
+	}
+	s := h.g.Snapshot(h.now)
+	if s.IP != "" || s.Status != Suspect || !h.p.frozen[claude.PID] {
+		t.Fatalf("mode switch must clear old IP and hold pause, got ip=%q status=%v frozen=%v", s.IP, s.Status, h.p.frozen[claude.PID])
+	}
+}
+
+func TestPendingResumeRetriedWhenAppRemovedFromProtection(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("claude should be frozen")
+	}
+	// Resume fails while removing claude from protected apps.
+	h.p.resumeErr = errors.New("eperm")
+	if err := h.g.ToggleApp(h.now, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("claude is still frozen on OS after Resume error")
+	}
+	if h.g.Snapshot(h.now).EnforceErr == "" {
+		t.Fatal("expected EnforceErr when releaseUntargeted Resume fails")
+	}
+	// Next Step after error clears must retry Resume and unfreeze claude.
+	h.p.resumeErr = nil
+	h.step(time.Second)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("pendingResume did not unfreeze removed app on retry")
+	}
+}
+
+func TestAllowCurrentIPErrRejectsUnconfirmedAndReportsDiskError(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 1, Others: []string{"1.2.3.4"}})
+	if err := h.g.AllowCurrentIPErr(h.now); err == nil {
+		t.Fatal("AllowCurrentIPErr must reject split/unconfirmed IP")
+	}
+	h.step(time.Second)
+	h.probe("95.24.1.1", "RU")
+	h.saveErr = errors.New("read-only fs")
+	if err := h.g.AllowCurrentIPErr(h.now); err == nil {
+		t.Fatal("AllowCurrentIPErr must surface SaveConfig error")
+	}
+}
+
+func TestUpdateReturnsSaveErrorWithoutMutatingState(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.saveErr = errors.New("disk full")
+	if err := h.g.Update(h.now, func(c *config.Config) { c.SplitMode = true }); err == nil {
+		t.Fatal("expected save error from Update")
+	}
+	if h.g.Snapshot(h.now).Config.SplitMode {
+		t.Fatal("in-memory config mutated despite SaveConfig failure")
+	}
+}
+
+func TestNetworkChangeAndProbeStuckClearMeasurementsAndHoldPause(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+
+	// Physical network change: must clear cached IP/votes so a non-network config update cannot resume early.
+	h.fp = "en0=192.168.1.50"
+	h.step(500 * time.Millisecond)
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.IP != "" {
+		t.Fatalf("expected IP cleared on network change, got %q", s.IP)
+	}
+	if err := h.g.Update(h.now, func(c *config.Config) { c.MenuBar = "country" }); err != nil {
+		t.Fatal(err)
+	}
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("non-network setting edit after network change resumed app using stale measurement")
+	}
+
+	// Fresh probe restores OK, then next periodic probe gets stuck (>30s): must clear measurements and pause.
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	h.step(6 * time.Second) // starts periodic probe
+	h.step(31 * time.Second) // exceeds probeStuck
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed || s.IP != "" || !h.p.frozen[claude.PID] {
+		t.Fatalf("expected Suspect/Unconfirmed with cleared IP on probeStuck, got status=%v reason=%v ip=%q frozen=%v", s.Status, s.Reason, s.IP, h.p.frozen[claude.PID])
+	}
+}
+
+func TestIPv6DisagreementAndPerAppRouteFailureAndCloseErrorPreserved(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	h.p.procs = append(h.p.procs, cursor)
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "cursor"}
+	c.AppRules = map[string]config.Allow{"cursor": {IPs: []string{"64.49.12.139"}}}
+	c.NeverClose = false
+	c.Grace = config.Duration(5 * time.Second)
+	c.CloseTimeout = config.Duration(10 * time.Second)
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// 1. IPv6 disagreement (IP6Others non-empty) must block as Unconfirmed and refuse AllowCurrentIP of disputed IPv6.
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		IP6: "2a0e:1c80:1::1", Country6: "US", IP6Others: []string{"2a02:2698:1::9"},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed {
+		t.Fatalf("expected Unconfirmed on IPv6 disagreement, got %v", s.Reason)
+	}
+
+	// 2. When Claude route fails while ChatGPT/Perplexity succeed, Claude group is Unconfirmed while Cursor group is OK.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{
+			{Service: "Claude", Error: true},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Perplexity", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	if !h.p.frozen[claude.PID] || h.p.frozen[cursor.PID] {
+		t.Fatalf("expected claude frozen and cursor running when only Claude route failed: claude=%v cursor=%v", h.p.frozen[claude.PID], h.p.frozen[cursor.PID])
+	}
+
+	// 3. When grace expires and Close fails in toBlocked, enforceGroup in the same tick must preserve the Close error.
+	h.p.closeErr = errors.New("sigterm failed")
+	h.step(6 * time.Second)
+	s := h.g.Snapshot(h.now)
+	if s.EnforceErr == "" || s.EnforceErrApps["claude"] == "" {
+		t.Fatalf("Close error from toBlocked was wiped in same tick: err=%q apps=%+v", s.EnforceErr, s.EnforceErrApps)
+	}
+}
+
+func TestReadOnlyRecoveryPolicyForcesSafeFlags(t *testing.T) {
+	p := newFakeProcs(claude)
+	unsafeCfg := config.Default()
+	unsafeCfg.Allow.IPs = []string{"64.137.54.87"}
+	unsafeCfg.TrustedNetworks = []config.TrustedNetwork{{Name: "Home", ID: "aa:bb:cc:dd:ee:ff"}}
+	unsafeCfg.BlockWhenOffline = false
+	unsafeCfg.NeverClose = false
+	unsafeCfg.FreezeOnNetworkChange = false
+	g := New(unsafeCfg, Deps{
+		Fingerprint:    func() string { return "en0=1" },
+		StartProbe:     func(uint64, *config.Config) {},
+		Procs:          p,
+		ConfigReadOnly: true,
+	})
+	now := time.Now()
+	g.Step(now)
+	// Offline error during recovery must NOT unlock apps even if previous config had BlockWhenOffline=false.
+	g.HandleProbe(now, ProbeResult{Err: errors.New("offline"), NetID: "aa:bb:cc:dd:ee:ff"})
+	s := g.Snapshot(now)
+	if s.Status != Suspect || !p.frozen[claude.PID] || !s.Config.NeverClose || !s.Config.BlockWhenOffline {
+		t.Fatalf("recovery mode failed to enforce safe policy: status=%v frozen=%v cfg=%+v", s.Status, p.frozen[claude.PID], s.Config)
+	}
+}
+
+func TestOwnedStopsRespectsCtrlZAndReFreezesExternalSIGCONT(t *testing.T) {
+	owned := procs.Proc{PID: 100, Start: 11, Name: "Claude", Path: claude.Path, StopKnown: true, Stopped: true}
+	ctrlZ := procs.Proc{PID: 101, Start: 22, Name: "claude", Path: "/usr/local/bin/claude", StopKnown: true, Stopped: true}
+	running := procs.Proc{PID: 102, Start: 33, Name: "claude", Path: "/usr/local/bin/claude", StopKnown: true, Stopped: false}
+	p := newFakeProcs(owned, ctrlZ, running)
+
+	cfg := config.Default()
+	cfg.Allow.IPs = []string{"64.137.54.87"}
+	cfg.AllowInitialized = true
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	g := New(cfg, Deps{
+		Fingerprint:       func() string { return "en0=1" },
+		StartProbe:        func(uint64, *config.Config) {},
+		Procs:             p,
+		InitialOwnedStops: map[int]int64{100: 11}, // only PID 100 was frozen by SATOR Gate before crash
+	})
+
+	// Startup step + allowed probe -> OK.
+	g.Step(now)
+	g.HandleProbe(now, ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2})
+	if s := g.Snapshot(now); s.Status != OK {
+		t.Fatalf("expected OK, got %v", s.Status)
+	}
+	// Owned crash-frozen process (PID 100) must be resumed; user Ctrl+Z process (PID 101) must NEVER be resumed!
+	if p.procs[0].Stopped {
+		t.Fatal("owned stop PID 100 was not resumed")
+	}
+	if !p.procs[1].Stopped || p.resumes[101] != 0 || p.freezes[101] != 0 {
+		t.Fatalf("user Ctrl+Z process PID 101 was touched: stopped=%v resumes=%d freezes=%d", p.procs[1].Stopped, p.resumes[101], p.freezes[101])
+	}
+	if g.Snapshot(now).FrozenApps["claude"] {
+		t.Fatal("user Ctrl+Z process must not mark FrozenApps[claude]=true")
+	}
+
+	// While in OK, user suspends PID 102 with Ctrl+Z -> next Step must NOT wake PID 102.
+	p.procs[2].Stopped = true
+	now = now.Add(time.Second)
+	g.Step(now)
+	if !p.procs[2].Stopped || p.resumes[102] > 1 {
+		t.Fatalf("Ctrl+Z during OK was resumed by guard: stopped=%v resumes=%d", p.procs[2].Stopped, p.resumes[102])
+	}
+	// User runs `fg` on PID 102 -> running again.
+	p.procs[2].Stopped = false
+
+	// Disallowed IP -> Suspect: PID 100 and PID 102 get frozen and recorded in FrozenPIDs; Ctrl+Z PID 101 remains untouched.
+	now = now.Add(time.Second)
+	g.HandleProbe(now, ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2})
+	snap := g.Snapshot(now)
+	if snap.Status != Suspect || !p.procs[0].Stopped || !p.procs[2].Stopped {
+		t.Fatalf("expected Suspect with active processes frozen, got status=%v p0=%v p2=%v", snap.Status, p.procs[0].Stopped, p.procs[2].Stopped)
+	}
+	if len(snap.FrozenPIDs) != 2 || snap.FrozenPIDs[0].PID != 100 || snap.FrozenPIDs[1].PID != 102 {
+		t.Fatalf("expected FrozenPIDs [100, 102], got %+v", snap.FrozenPIDs)
+	}
+
+	// External SIGCONT wakes PID 100 while still in Suspect -> next Step must re-freeze PID 100!
+	beforeFreezes := p.freezes[100]
+	p.procs[0].Stopped = false
+	p.frozen[100] = false
+	now = now.Add(500 * time.Millisecond)
+	g.Step(now)
+	if !p.procs[0].Stopped || p.freezes[100] <= beforeFreezes {
+		t.Fatalf("externally woken process in Suspect was not re-frozen: stopped=%v freezes=%d->%d", p.procs[0].Stopped, beforeFreezes, p.freezes[100])
+	}
+
+	// Also verify resume(gr) wakes a process in g.running whose stop is owned even if gr.frozen was cleared.
+	g.mu.Lock()
+	g.groups[0].frozen = map[int]procs.Proc{}
+	g.mu.Unlock()
+	now = now.Add(time.Second)
+	g.HandleProbe(now, ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2})
+	if p.procs[0].Stopped || p.procs[2].Stopped {
+		t.Fatalf("owned stops in gr.running were not resumed on OK: p0=%v p2=%v", p.procs[0].Stopped, p.procs[2].Stopped)
+	}
+	if !p.procs[1].Stopped {
+		t.Fatal("user Ctrl+Z PID 101 must still be stopped after returning to OK")
+	}
+}
+
+func TestEmptyInitialOwnedStopsOnFreshStartPreservesCtrlZ(t *testing.T) {
+	ctrlZ := procs.Proc{PID: 201, Start: 10, Name: "claude", Path: "/usr/local/bin/claude", StopKnown: true, Stopped: true}
+	active := procs.Proc{PID: 202, Start: 20, Name: "Claude", Path: claude.Path, StopKnown: true, Stopped: false}
+	p := newFakeProcs(ctrlZ, active)
+
+	cfg := config.Default()
+	cfg.Allow.IPs = []string{"64.137.54.87"}
+	cfg.AllowInitialized = true
+	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+
+	g := New(cfg, Deps{
+		Fingerprint:       func() string { return "en0=1" },
+		StartProbe:        func(uint64, *config.Config) {},
+		Procs:             p,
+		InitialOwnedStops: map[int]int64{}, // fresh start with no prior state.json
+	})
+
+	// Step in Starting: active PID 202 is frozen and recorded in FrozenPIDs; pre-stopped Ctrl+Z PID 201 gets neither Resume nor ownedStops!
+	g.Step(now)
+	sStart := g.Snapshot(now)
+	if p.resumes[201] != 0 || p.freezes[201] != 0 || !p.procs[0].Stopped {
+		t.Fatalf("pre-stopped Ctrl+Z PID 201 was touched in Starting: resumes=%d freezes=%d stopped=%v", p.resumes[201], p.freezes[201], p.procs[0].Stopped)
+	}
+	if !p.procs[1].Stopped || len(sStart.FrozenPIDs) != 1 || sStart.FrozenPIDs[0].PID != 202 {
+		t.Fatalf("expected only active PID 202 in FrozenPIDs during Starting, got %+v (active stopped=%v)", sStart.FrozenPIDs, p.procs[1].Stopped)
+	}
+
+	// Transition Starting -> OK: active PID 202 resumes; Ctrl+Z PID 201 remains stopped with zero Resume calls.
+	g.HandleProbe(now, ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2})
+	sOK := g.Snapshot(now)
+	if sOK.Status != OK || p.procs[1].Stopped || len(sOK.FrozenPIDs) != 0 {
+		t.Fatalf("expected OK with active PID 202 resumed and empty FrozenPIDs, got status=%v p202Stopped=%v frozenPIDs=%+v", sOK.Status, p.procs[1].Stopped, sOK.FrozenPIDs)
+	}
+	if p.resumes[201] != 0 || !p.procs[0].Stopped {
+		t.Fatalf("pre-stopped Ctrl+Z PID 201 was woken on Starting->OK: resumes=%d stopped=%v", p.resumes[201], p.procs[0].Stopped)
+	}
+}
+
+func TestIPIntelModesInfoWarnAndBlockIncludingAsyncSetIntel(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	dcIntel := IntelInfo{ISP: "DigitalOcean, LLC", Hosting: true, Risk: "high", RiskReason: "datacenter"}
+
+	// 1. Default mode is "info": datacenter IP does NOT block and does NOT emit EvIntelWarn.
+	h.step(0)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, Intel: dcIntel})
+	h.want(OK)
+	if h.had(EvIntelWarn) {
+		t.Fatal("info mode must not emit EvIntelWarn")
+	}
+
+	// 2. Switch to "warn": emits EvIntelWarn once per unique (ip|reason|tz), keeps status OK.
+	h.events = nil
+	if err := h.g.Update(h.now, func(c *config.Config) { c.IPIntelMode = "warn" }); err != nil {
+		t.Fatal(err)
+	}
+	h.want(OK)
+	warns := 0
+	for _, e := range h.events {
+		if e.Kind == EvIntelWarn && e.Notify {
+			warns++
+		}
+	}
+	if warns != 1 {
+		t.Fatalf("expected exactly 1 EvIntelWarn on switch to warn, got %d (%+v)", warns, h.events)
+	}
+	// Repeat probe with identical intel -> must NOT warn a second time.
+	h.events = nil
+	h.step(5 * time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, Intel: dcIntel})
+	if h.had(EvIntelWarn) {
+		t.Fatal("warn mode emitted duplicate EvIntelWarn for same IP and reason")
+	}
+
+	// 3. Switch to "block": immediately pauses apps with Reason == IntelRisk.
+	if err := h.g.Update(h.now, func(c *config.Config) { c.IPIntelMode = "block" }); err != nil {
+		t.Fatal(err)
+	}
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != IntelRisk || !h.p.frozen[claude.PID] {
+		t.Fatalf("expected Suspect/IntelRisk in block mode, got status=%v reason=%v frozen=%v", s.Status, s.Reason, h.p.frozen[claude.PID])
+	}
+
+	// 4. Async SetIntel: probe arrives with lookup_pending (OK), then SetIntel delivers TZ mismatch -> pauses with IntelRisk!
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Intel: IntelInfo{Risk: "unknown", RiskReason: "lookup_pending"},
+	})
+	h.want(OK)
+	h.g.SetIntel(h.now, "64.137.54.87", IntelInfo{
+		ISP: "KPN", Risk: "medium", RiskReason: "tz_mismatch", TZMismatch: true, TZDiffHours: 5,
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != IntelRisk || !h.p.frozen[claude.PID] {
+		t.Fatalf("async SetIntel in block mode did not pause apps: status=%v reason=%v frozen=%v", s.Status, s.Reason, h.p.frozen[claude.PID])
+	}
+}
+
+func TestKimiGroupRouteFailed(t *testing.T) {
+	kimiProc := procs.Proc{PID: 400, Name: "kimi", Path: "/Users/u/.kimi-code/bin/kimi"}
+	h := newHarness(t, "64.49.12.139")
+	h.p.procs = append(h.p.procs, kimiProc)
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "kimi"}
+	c.AppRules = map[string]config.Allow{"kimi": {IPs: []string{"64.49.12.139"}}}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Perplexity", IP: "64.49.12.139", Country: "US"},
+			{Service: "Kimi", Error: true},
+		},
+	})
+	if h.p.frozen[claude.PID] || !h.p.frozen[kimiProc.PID] {
+		t.Fatalf("expected kimi frozen and claude running when only Kimi route failed: claude=%v kimi=%v", h.p.frozen[claude.PID], h.p.frozen[kimiProc.PID])
+	}
+}

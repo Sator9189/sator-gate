@@ -1,0 +1,88 @@
+/* Shared by the popup and the "paused" page. The SATOR system, as in the
+   app's panel (internal/ui/panel/app.css): porcelain and blue in light,
+   soft graphite in dark, opaque tints, pixel squares instead of round dots,
+   corner brackets on the paused card. Fonts: native SF Pro for text, SF Mono for numbers. */
+:root {
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+:root {
+  --bg: #F7F6F2; --card: #FFFFFF; --text: #202A36; --muted: #5B6472; --line: #E2E0E8; --soft: #EFEEF4; --soft-hover: #E3E1EC;
+  --blue: #1560E0; --brand: #1560E0; --on-blue: #FFFFFF; --ink: #0E50C4;
+  --ok: #23885A; --warn: #C27A12; --bad: #C2352B;
+  --t-warn: #FBE6D5; --ti-warn: #8F4512;
+  --doors: var(--muted);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17212E; --card: #253447; --text: #F4F6FA; --muted: #AAB8CA; --line: #3B4D63; --soft: #34465B; --soft-hover: #3F546D;
+    --blue: #8CB8FF; --brand: #8CB8FF; --on-blue: #0B2347; --ink: #9CC3FF;
+    --ok: #4CC38A; --warn: #E0A53A; --bad: #FF968A;
+    --t-warn: #4A382C; --ti-warn: #F2C39E;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: 14px/1.45 var(--sans); color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
+button { font: inherit; cursor: pointer; border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; background: var(--card); color: var(--text); font-weight: 600; transition: transform .1s, background .15s, border-color .15s; }
+button:hover { background: var(--soft); }
+button:active { transform: translateY(1px); }
+button.pri { background: var(--blue); border-color: var(--blue); color: var(--on-blue); }
+button.pri:hover { background: var(--blue); filter: brightness(1.06); }
+button.override { margin-top: 16px; padding: 10px 14px; background: var(--soft); color: var(--text); border-color: var(--line); }
+button.override:hover { background: var(--soft-hover); border-color: var(--ink); }
+button.override:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+svg.px { display: block; flex: none; shape-rendering: crispEdges; }
+.top { display: flex; align-items: center; gap: 10px; font: 650 15px var(--display); letter-spacing: -.02em; }
+.top svg.gate { width: 28px; height: 28px; }
+.gate-ok { --doors: var(--ok); }
+.gate-warn, body.blocked { --doors: var(--warn); }
+.gate-off { --doors: var(--muted); }
+.gate-bad, body.blocked.gate-bad { --doors: var(--bad); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+.state { display: flex; align-items: center; gap: 8px; font-weight: 700; margin-top: 14px; }
+.dot { width: 8px; height: 8px; background: var(--muted); flex: none; }
+.ok .dot { background: var(--ok); } .warn .dot { background: var(--warn); } .bad .dot { background: var(--bad); }
+.muted { color: var(--muted); }
+
+/* the paused page */
+body.blocked { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+.blocked .card { position: relative; width: min(480px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 28px; box-shadow: 0 30px 80px -30px rgb(32 42 54 / .35); }
+.blocked .card::before, .blocked .card::after {
+  content: ""; position: absolute; width: 12px; height: 12px; color: var(--ink);
+  background: linear-gradient(currentColor, currentColor) 0 0 / 12px 4px no-repeat, linear-gradient(currentColor, currentColor) 0 0 / 4px 12px no-repeat;
+}
+.blocked .card::before { left: 10px; top: 10px; }
+.blocked .card::after { right: 10px; bottom: 10px; transform: rotate(180deg); }
+.blocked .state { display: inline-flex; padding: 6px 12px; border-radius: 8px; background: var(--t-warn); color: var(--ti-warn); margin-top: 18px; }
+.blocked p { color: var(--muted); margin: 12px 0 0; }
+.blocked .url { font-size: 12.5px; word-break: break-all; }
+.blocked .why { font-size: 13px; }
+
+/* popup */
+body.popup { width: 340px; padding: 14px; }
+.popup .sec { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-top: 10px; }
+.popup .sec h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.popup .sec h3::before {
+  content: ""; width: 8px; height: 8px; flex: none;
+  background: linear-gradient(var(--ink), var(--ink)) 0 0 / 4px 4px no-repeat, linear-gradient(var(--ink), var(--ink)) 4px 4px / 4px 4px no-repeat;
+}
+.popup .ip { font: 600 18px var(--mono); letter-spacing: -.02em; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.popup .sites { max-height: 190px; overflow: auto; margin: 0 -4px; }
+.popup label.site { display: flex; align-items: center; gap: 8px; padding: 4px; border-radius: 8px; font-size: 13px; }
+.popup label.site:hover { background: var(--soft); }
+.popup label.site input { accent-color: var(--blue); }
+.popup .add { display: flex; gap: 6px; margin-top: 8px; }
+.popup .add input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; background: var(--soft); color: var(--text); font: inherit; }
+.popup .add input:focus { outline: 2px solid var(--ink); border-color: transparent; }
+.popup .rtc { font-size: 13px; margin-top: 8px; }
+.popup .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.popup .foot { display: flex; justify-content: space-between; margin-top: 10px; font-size: 12px; }
+.popup .foot a { color: var(--muted); text-decoration: none; }
+.popup .note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.top b span { color: var(--ink); }

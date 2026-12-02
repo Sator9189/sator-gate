@@ -1,0 +1,17 @@
+SATOR Gate
+Copyright (C) 2026 SATOR
+
+SATOR Gate is licensed under the GNU General Public License v3.0, see LICENSE.
+
+Attribution and upstream notice:
+SATOR Gate is an independent derivative work (fork) based on the open-source code
+of Kordon published before 3 November 2026 under the GNU General Public License v3.0
+(upstream commit e01c7c439bf06ba10118e7a0a05b1c445be0c535, Copyright (C) 2026 Efimov Dev, https://efimovdev.ru).
+
+SATOR Gate uses its own name, logo, bundle identifiers, configuration directory,
+local extension port, and independent releases, and is not affiliated with or
+endorsed by Efimov Dev.
+
+Fonts in internal/ui/panel/fonts: Golos Text (Copyright 2019 The Golos Text Project Authors) and
+Unbounded (Copyright 2022 The Unbounded Project Authors), both under the SIL Open Font License 1.1;
+the license texts are next to the font files and included in binary distributions.

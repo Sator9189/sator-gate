@@ -1,0 +1,7 @@
+dist/
+build/
+*.syso
+.DS_Store
+na-proverku/
+PLAN.md
+.claude/

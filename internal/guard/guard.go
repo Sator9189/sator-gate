@@ -1,0 +1,1295 @@
+// Package guard is SATOR Gate's core: it decides when the protected apps may run.
+//
+//	Starting ──first check──▶ OK ◀───────── allowed IP ──────────┐
+//	                           │                                 │
+//	         network changed / IP not allowed / offline          │
+//	                           ▼                                 │
+//	                        Suspect (apps frozen) ── grace ──▶ Blocked (apps closed)
+//
+// Suspect freezes the apps instead of killing them: if the right IP comes back
+// within the grace period they continue as if nothing happened.
+//
+// Apps with their own rules (app_rules) form separate groups, each with its own
+// state: Claude can be frozen while Cursor, allowed in more countries, runs on.
+//
+// Guard does no I/O of its own beyond Deps and is driven by Step and HandleProbe,
+// so tests can run it on a fake clock.
+package guard
+
+import (
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/procs"
+)
+
+var errConfigReadOnly = errors.New("config.yaml is read-only after a parse error; fix or restore it first")
+
+type Status int
+
+const (
+	Starting Status = iota // the first IP check hasn't finished
+	OK                     // apps may run
+	Suspect                // apps frozen, waiting for an allowed IP
+	Blocked                // apps closed until an allowed IP is back
+)
+
+// worse orders statuses for the overall state shown in the menu.
+func worse(a, b Status) bool {
+	rank := map[Status]int{OK: 0, Starting: 1, Suspect: 2, Blocked: 3}
+	return rank[a] > rank[b]
+}
+
+type Reason int
+
+const (
+	NoReason     Reason = iota
+	NetChanged          // routine re-check after a network change
+	IPNotAllowed        // the public IPv4 is not on the allow-list
+	Offline             // no internet
+	IPv6Leak            // IPv4 is fine, but there is a public IPv6 that isn't allowed
+	Unconfirmed         // services disagree about the IP, or too few answered
+	DNSLeak             // DNS lookups go out somewhere else than the VPN (dns_check: block)
+	RouteBypass         // route_check: route to an AI service bypasses the allowed VPN
+	IntelRisk           // ip_intel_mode: block when IP is datacenter/sanctioned or timezone mismatches
+)
+
+const (
+	// FastCheck is the re-check interval while something is wrong.
+	FastCheck = 2 * time.Second
+	// probeStuck guards against a check that never reports back.
+	probeStuck = 30 * time.Second
+	historyLen = 50
+)
+
+// Forever pauses until SATOR Gate restarts.
+const Forever = time.Duration(1<<63 - 1)
+
+type RouteResult struct {
+	Service string `json:"service"`
+	IP      string `json:"ip"`
+	Country string `json:"country,omitempty"`
+	Error   bool   `json:"error,omitempty"`
+}
+
+// IntelInfo summarizes anti-ban IP reputation and timezone alignment for the active egress IP.
+type IntelInfo struct {
+	ISP           string `json:"isp,omitempty"`
+	ASN           string `json:"asn,omitempty"`
+	Source        string `json:"source,omitempty"`
+	Hosting       bool   `json:"hosting,omitempty"`
+	Risk          string `json:"risk,omitempty"`       // low, medium, high, unknown
+	RiskReason    string `json:"riskReason,omitempty"` // sanctioned, datacenter, tz_mismatch, lookup_failed
+	IPTimezone    string `json:"ipTimezone,omitempty"`
+	LocalTimezone string `json:"localTimezone,omitempty"`
+	TZMismatch    bool   `json:"tzMismatch,omitempty"`
+	TZDiffHours   int    `json:"tzDiffHours,omitempty"`
+}
+
+type ProbeResult struct {
+	Gen                     uint64 // probe generation; stale results from previous networks/configs are dropped
+	IP, Country             string
+	DirectIP, DirectCountry string // populated in split_mode to display the direct/home IP alongside the AI tunnel IP
+	Votes                   int    // how many IP services (or AI routes in split_mode) agreed on IP
+	Others                  []string
+	IP6, Country6           string   // public IPv6, empty if there is none
+	IP6Others               []string // differing IPv6 addresses when IPv6 services disagree
+	IP6Failed               bool     // IPv6 check ran and all IPv6 probes failed
+	DNS, DNSCountry         string   // public address of the DNS resolver in use
+	Routes                  []RouteResult
+	Intel                   IntelInfo
+	NetID                   string // identifies the local network (the router's MAC)
+	Err                     error
+}
+
+type Deps struct {
+	Fingerprint func() string
+	// StartProbe begins an IP check in the background; its result must come back through HandleProbe with Gen.
+	StartProbe        func(gen uint64, c *config.Config)
+	CancelProbe       func()
+	Procs             procs.Controller
+	SaveConfig        func(*config.Config) error
+	ConfigReadOnly    bool
+	Self              int
+	InitialOwnedStops map[int]int64 // PID -> Start from state.json so crash recovery only wakes owned stops
+}
+
+// group is a set of apps sharing one allow-list, with its own state.
+type group struct {
+	key        string // "" for the shared rules, else the app_rules key
+	tgts       []procs.Target
+	status     Status
+	reason     Reason
+	since      time.Time
+	frozen     map[int]procs.Proc
+	closing    map[int]time.Time
+	running    []procs.Proc
+	enforceErr string
+	failedApps map[string]string
+	notifiedKO bool // "can't start" already said during this block
+}
+
+func newGroup(key string, st Status) *group {
+	return &group{
+		key:        key,
+		status:     st,
+		frozen:     map[int]procs.Proc{},
+		closing:    map[int]time.Time{},
+		failedApps: map[string]string{},
+	}
+}
+
+func (gr *group) names() []string {
+	var n []string
+	for _, t := range gr.tgts {
+		n = append(n, t.Name)
+	}
+	return n
+}
+
+type Guard struct {
+	mu     sync.Mutex
+	d      Deps
+	cfg    *config.Config
+	groups []*group
+
+	ip, country             string
+	directIP, directCountry string
+	ip6, cc6                string
+	ip6Others               []string
+	ip6Failed               bool
+	votes                   int
+	others                  []string
+	dns, dnsCC              string
+	routes                  []RouteResult
+	intel                   IntelInfo
+	enforceErr              string
+	pendingResume           map[int]procs.Proc
+	ownedStops              map[int]int64 // PID -> Start for processes frozen by SATOR Gate
+	netID                   string
+	offline                 bool
+	known                   bool // at least one check finished
+	lastFP                  string
+	nextCheck               time.Time
+	probing                 bool
+	probeGen                uint64
+	probeStarted            time.Time
+	pausedUntil  time.Time
+	recovered    bool
+	lastStep     time.Time
+	dnsWarned    string
+	intelWarned  string
+
+	counters Counters
+	history  []Event
+	listener func(Snapshot, []Event)
+	pending  []Event
+	lastKey  string
+}
+
+// Counters are totals since SATOR Gate started, for the statistics.
+type Counters struct {
+	Freezes, Saves, Blocks, Killed int
+	FrozenSeconds                  float64
+}
+
+func New(cfg *config.Config, d Deps) *Guard {
+	owned := make(map[int]int64, len(d.InitialOwnedStops))
+	for pid, start := range d.InitialOwnedStops {
+		owned[pid] = start
+	}
+	g := &Guard{d: d, pendingResume: map[int]procs.Proc{}, ownedStops: owned}
+	if d.ConfigReadOnly && cfg != nil {
+		cfg = cfg.Clone()
+		cfg.Allow = config.Allow{}
+		cfg.AppRules = map[string]config.Allow{}
+		cfg.TrustedNetworks = nil
+		cfg.BlockWhenOffline = true
+		cfg.NeverClose = true
+		cfg.FreezeOnNetworkChange = true
+		cfg.AllowInitialized = true
+	}
+	g.setConfig(cfg)
+	return g
+}
+
+// OnChange is called after every change with the new state and the events since the last call.
+func (g *Guard) OnChange(f func(Snapshot, []Event)) {
+	g.mu.Lock()
+	g.listener = f
+	g.mu.Unlock()
+}
+
+// setConfig applies a config and regroups the apps, keeping each group's state.
+// It returns apps it un-froze because their rule went away and their new group is fine.
+func (g *Guard) setConfig(c *config.Config) []procs.Proc {
+	g.cfg = c.Clone()
+	all := procs.Targets(g.cfg)
+	byKey := map[string][]procs.Target{}
+	order := []string{""}
+	for _, t := range all {
+		key := ""
+		if _, ok := g.cfg.AppRules[t.ID]; ok {
+			key = t.ID
+		}
+		if _, seen := byKey[key]; !seen && key != "" {
+			order = append(order, key)
+		}
+		byKey[key] = append(byKey[key], t)
+	}
+	old := map[string]*group{}
+	for _, gr := range g.groups {
+		old[gr.key] = gr
+	}
+	// A new group starts where the shared group is: reevaluateAll fixes it right
+	// after, except while offline, and then the shared group's state is the right one.
+	base := old[""]
+	var groups []*group
+	for _, key := range order {
+		gr, ok := old[key]
+		if !ok {
+			gr = newGroup(key, Starting)
+			if base != nil {
+				gr.status, gr.reason, gr.since = base.status, base.reason, base.since
+			}
+		}
+		delete(old, key)
+		gr.tgts = byKey[key]
+		groups = append(groups, gr)
+	}
+	g.groups = groups
+	// Apps of a group that's gone move to the group that owns them now, so the
+	// next evaluation resumes them with the usual notice; anything left is resumed.
+	var resumed []procs.Proc
+	for _, gone := range old {
+		for pid, p := range gone.frozen {
+			if to := g.ownerOf(p); to != nil && to.status != OK {
+				to.frozen[pid] = p
+			} else {
+				if err := g.d.Procs.Resume(p); err != nil {
+					g.pendingResume[pid] = p
+					g.enforceErr = "resume " + p.Name + ": " + err.Error()
+				} else {
+					delete(g.ownedStops, pid)
+					if gone.reason != NetChanged {
+						resumed = append(resumed, p)
+					}
+				}
+			}
+		}
+	}
+	return resumed
+}
+
+func (g *Guard) paused(now time.Time) bool { return now.Before(g.pausedUntil) }
+
+func (g *Guard) allowFor(gr *group) config.Allow {
+	if gr.key == "" {
+		return g.cfg.Allow
+	}
+	return g.cfg.AppRules[gr.key]
+}
+
+func (g *Guard) trusted() bool {
+	_, ok := g.cfg.Trusted(g.netID)
+	return ok
+}
+
+func (g *Guard) ownsStop(p procs.Proc) bool {
+	start, ok := g.ownedStops[p.PID]
+	return ok && start == p.Start
+}
+
+func (g *Guard) intelBad() bool {
+	return g.intel.Risk == "high" || g.intel.TZMismatch
+}
+
+func (g *Guard) maybeWarnIntel(now time.Time) {
+	if g.offline || g.ip == "" || g.paused(now) {
+		return
+	}
+	if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "warn" && !g.trusted() && g.intelBad() {
+		if k := g.ip + "|" + g.intel.RiskReason + "|" + strconv.FormatBool(g.intel.TZMismatch); k != g.intelWarned {
+			g.intelWarned = k
+			g.emit(now, Event{Kind: EvIntelWarn, IP: g.ip, Country: g.country, Intel: g.intel, Notify: true})
+		}
+	}
+}
+
+// dnsLeak: the resolver is in another country than the VPN exit, and that country isn't allowed either.
+func (g *Guard) dnsLeak(a config.Allow) bool {
+	return g.dnsCC != "" && g.country != "" && g.dnsCC != g.country && !slices.Contains(a.Countries, g.dnsCC)
+}
+
+func (g *Guard) routeBypass(a config.Allow) (RouteResult, bool) {
+	for _, rt := range g.routes {
+		if rt.Error || rt.IP == "" {
+			continue
+		}
+		if !a.Matches(rt.IP, rt.Country) {
+			return rt, true
+		}
+	}
+	return RouteResult{}, false
+}
+
+func (g *Guard) emit(now time.Time, e Event) {
+	e.At = now
+	switch e.Kind {
+	case EvFrozen:
+		g.counters.Freezes++
+	case EvResumed:
+		g.counters.Saves++
+	case EvBlocked:
+		g.counters.Blocks++
+	case EvKilledNew:
+		g.counters.Killed++
+	}
+	g.history = append(g.history, e)
+	if len(g.history) > historyLen {
+		g.history = g.history[len(g.history)-historyLen:]
+	}
+	g.pending = append(g.pending, e)
+}
+
+// publish must be called with g.mu held; it runs the listener without the lock.
+func (g *Guard) publish(now time.Time) {
+	s := g.snapshot(now)
+	key := s.key()
+	if key == g.lastKey && len(g.pending) == 0 {
+		return
+	}
+	g.lastKey = key
+	evs := g.pending
+	g.pending = nil
+	if f := g.listener; f != nil {
+		g.mu.Unlock()
+		f(s, evs)
+		g.mu.Lock()
+	}
+}
+
+// Step runs every ~500 ms and on OS network events: notices network changes,
+// schedules checks, enforces the state.
+func (g *Guard) Step(now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.lastStep.IsZero() {
+		if dt := now.Sub(g.lastStep).Seconds(); dt > 0 && dt < 5 && g.anyAlarm() {
+			g.counters.FrozenSeconds += dt
+		}
+	}
+	g.lastStep = now
+
+	if fp := g.d.Fingerprint(); fp != g.lastFP {
+		if g.lastFP != "" {
+			g.emit(now, Event{Kind: EvNetChanged})
+			g.clearMeasurements()
+			if g.cfg.FreezeOnNetworkChange && !g.paused(now) {
+				for _, gr := range g.groups {
+					if gr.status == OK {
+						g.toSuspect(now, gr, NetChanged)
+					}
+				}
+			}
+		}
+		g.lastFP = fp
+		g.invalidateProbe(now) // drop any in-flight check from the old network
+	}
+
+	if !g.pausedUntil.IsZero() && !g.paused(now) {
+		g.pausedUntil = time.Time{}
+		g.emit(now, Event{Kind: EvUnpaused})
+		g.nextCheck = now
+	}
+
+	if g.probing && now.Sub(g.probeStarted) > probeStuck {
+		g.clearMeasurements()
+		g.invalidateProbe(now)
+		if !g.paused(now) {
+			for _, gr := range g.groups {
+				if gr.status == OK {
+					g.toSuspect(now, gr, Unconfirmed)
+				}
+			}
+		}
+	}
+	if !g.probing && !now.Before(g.nextCheck) {
+		g.probing = true
+		g.probeGen++
+		g.probeStarted = now
+		g.d.StartProbe(g.probeGen, g.cfg.Clone())
+	}
+
+	for _, gr := range g.groups {
+		if !g.cfg.NeverClose && gr.status == Suspect && now.Sub(gr.since) >= g.cfg.Grace.D() {
+			g.toBlocked(now, gr)
+		}
+	}
+	g.enforce(now)
+	g.publish(now)
+}
+
+func (g *Guard) clearMeasurements() {
+	g.ip, g.country, g.directIP, g.directCountry = "", "", "", ""
+	g.ip6, g.cc6, g.ip6Others, g.ip6Failed = "", "", nil, false
+	g.votes, g.others = 0, nil
+	g.dns, g.dnsCC, g.routes, g.intel = "", "", nil, IntelInfo{}
+	g.netID = ""
+}
+
+func (g *Guard) invalidateProbe(now time.Time) {
+	if g.probing {
+		g.probeGen++
+		g.probing = false
+		if g.d.CancelProbe != nil {
+			g.d.CancelProbe()
+		}
+	}
+	g.nextCheck = now
+}
+
+// HandleProbe takes the result of an IP check started by StartProbe.
+func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r.Gen != 0 && r.Gen != g.probeGen {
+		return // stale probe from an older network or config; ignore safely
+	}
+	defer g.publish(now)
+	g.probing = false
+	g.known = true
+
+	if r.NetID != g.netID {
+		g.netID = r.NetID
+		if n, ok := g.cfg.Trusted(r.NetID); ok {
+			g.emit(now, Event{Kind: EvTrusted, Network: n.Name})
+		}
+	}
+
+	if r.Err != nil {
+		if !g.offline {
+			g.emit(now, Event{Kind: EvOffline})
+		}
+		g.clearMeasurements()
+		g.offline = true
+		g.nextCheck = now.Add(FastCheck)
+		if g.paused(now) {
+			return
+		}
+		for _, gr := range g.groups {
+			switch {
+			case g.cfg.BlockWhenOffline && (gr.status == OK || gr.status == Starting):
+				g.toSuspect(now, gr, Offline)
+			case gr.status == Suspect:
+				gr.reason = Offline
+			case !g.cfg.BlockWhenOffline && gr.status == Starting:
+				gr.status = OK
+			}
+		}
+		return
+	}
+
+	if g.offline {
+		g.emit(now, Event{Kind: EvOnline, IP: r.IP, Country: r.Country})
+	} else if g.ip != "" && r.IP != g.ip {
+		g.emit(now, Event{Kind: EvIPChanged, IP: r.IP, Country: r.Country})
+	}
+	g.offline, g.ip, g.country = false, r.IP, r.Country
+	g.directIP, g.directCountry = r.DirectIP, r.DirectCountry
+	g.ip6, g.cc6, g.ip6Others, g.ip6Failed, g.votes, g.others = r.IP6, r.Country6, r.IP6Others, r.IP6Failed, r.Votes, r.Others
+	g.dns, g.dnsCC = r.DNS, r.DNSCountry
+	g.routes = append([]RouteResult(nil), r.Routes...)
+	g.intel = r.Intel
+
+	if !g.cfg.AllowInitialized && g.cfg.Allow.IsEmpty() && !g.d.ConfigReadOnly && g.canAutoAllow(r) {
+		// First run: persist the confirmed IP before mutating in-memory config so disk failure never diverges.
+		next := g.cfg.Clone()
+		next.Allow.AddIP(r.IP)
+		if r.IP6 != "" && len(r.IP6Others) == 0 && !next.SplitMode {
+			next.Allow.AddIP(r.IP6)
+		}
+		next.AllowInitialized = true
+		var saveErr error
+		if g.d.SaveConfig != nil {
+			saveErr = g.d.SaveConfig(next.Clone())
+		}
+		if saveErr != nil {
+			g.enforceErr = "save initial config: " + saveErr.Error()
+		} else {
+			g.cfg = next
+			g.emit(now, Event{Kind: EvAutoAllowed, IP: r.IP, Country: r.Country, Notify: true})
+		}
+	}
+
+	if g.cfg.DNSCheck == "warn" && !g.trusted() && g.dnsLeak(g.cfg.Allow) {
+		if k := g.netID + "|" + g.dnsCC; k != g.dnsWarned {
+			g.dnsWarned = k
+			g.emit(now, Event{Kind: EvDNSLeak, IP: g.dns, Country: g.dnsCC, Notify: true})
+		}
+	}
+	g.maybeWarnIntel(now)
+	g.reevaluateAll(now)
+}
+
+func (g *Guard) splitNeed() int {
+	n := len(g.routes)
+	if n == 0 {
+		return max(1, g.cfg.MinAgree)
+	}
+	return min(max(1, g.cfg.MinAgree), n)
+}
+
+func (g *Guard) canAutoAllow(r ProbeResult) bool {
+	if r.IP == "" || len(r.Others) > 0 {
+		return false
+	}
+	if g.cfg.SplitMode {
+		return r.Votes >= g.splitNeed()
+	}
+	return r.Votes >= g.cfg.Need()
+}
+
+func (g *Guard) allRoutesFailed() bool {
+	if len(g.routes) == 0 {
+		return false
+	}
+	for _, rt := range g.routes {
+		if !rt.Error && rt.IP != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Guard) groupRouteFailed(gr *group) bool {
+	if len(g.routes) == 0 {
+		return false
+	}
+	failed := map[string]bool{}
+	for _, rt := range g.routes {
+		if rt.Error || rt.IP == "" {
+			failed[strings.ToLower(rt.Service)] = true
+		}
+	}
+	if len(failed) == 0 {
+		return false
+	}
+	for _, t := range gr.tgts {
+		switch t.ID {
+		case "claude":
+			if failed["claude"] {
+				return true
+			}
+		case "chatgpt", "codex":
+			if failed["chatgpt"] {
+				return true
+			}
+		case "perplexity":
+			if failed["perplexity"] {
+				return true
+			}
+		case "kimi":
+			if failed["kimi"] {
+				return true
+			}
+		case "grok":
+			if failed["grok"] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// verdict says why the network is not trusted for a group, or NoReason if it is.
+func (g *Guard) verdict(gr *group) Reason {
+	if g.trusted() {
+		return NoReason
+	}
+	a := g.allowFor(gr)
+	if !a.Matches(g.ip, g.country) {
+		return IPNotAllowed
+	}
+	if g.cfg.SplitMode {
+		// In split-tunnel mode, AI routes are the source of truth; direct traffic may use the home IP.
+		if g.votes < g.splitNeed() {
+			return Unconfirmed
+		}
+		if len(g.others) > 0 {
+			return RouteBypass
+		}
+		if _, bad := g.routeBypass(a); bad {
+			return RouteBypass
+		}
+		if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "block" && g.intelBad() {
+			return IntelRisk
+		}
+		return NoReason
+	}
+	if g.votes < g.cfg.Need() || len(g.others) > 0 {
+		return Unconfirmed
+	}
+	if g.cfg.CheckIPv6 {
+		if len(g.ip6Others) > 0 {
+			return Unconfirmed
+		}
+		if g.ip6 != "" && !a.Matches(g.ip6, g.cc6) {
+			return IPv6Leak
+		}
+	}
+	if g.cfg.RouteCheck {
+		if _, bad := g.routeBypass(a); bad {
+			return RouteBypass
+		}
+		if g.allRoutesFailed() || g.groupRouteFailed(gr) {
+			return Unconfirmed
+		}
+	}
+	if g.cfg.DNSCheck == "block" && g.dnsLeak(a) {
+		return DNSLeak
+	}
+	if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "block" && g.intelBad() {
+		return IntelRisk
+	}
+	return NoReason
+}
+
+func (g *Guard) reevaluateAll(now time.Time) {
+	if g.offline || g.ip == "" {
+		return
+	}
+	allOK := true
+	for _, gr := range g.groups {
+		g.reevaluate(now, gr)
+		if gr.status != OK {
+			allOK = false
+		}
+	}
+	if allOK {
+		g.nextCheck = now.Add(g.cfg.CheckInterval.D())
+	} else {
+		g.nextCheck = now.Add(FastCheck)
+	}
+}
+
+func (g *Guard) reevaluate(now time.Time, gr *group) {
+	if g.paused(now) {
+		gr.status, gr.reason = OK, NoReason
+		return
+	}
+	why := g.verdict(gr)
+	if why == NoReason {
+		g.toOK(now, gr)
+		return
+	}
+	switch gr.status {
+	case OK, Starting:
+		g.toSuspect(now, gr, why)
+	case Suspect:
+		if gr.reason != why {
+			gr.reason = why
+			g.announceFrozen(now, gr)
+		}
+	case Blocked:
+		gr.reason = why
+	}
+}
+
+func (g *Guard) event(gr *group, kind EventKind, apps []string, notify bool) Event {
+	e := Event{Kind: kind, Reason: gr.reason, IP: g.ip, Country: g.country, IP6: g.ip6, Country6: g.cc6,
+		Others: g.others, DNS: g.dns, DNSCountry: g.dnsCC, Intel: g.intel, Apps: apps, Dur: g.cfg.Grace.D(), Notify: notify}
+	if gr.reason == RouteBypass {
+		if rt, ok := g.routeBypass(g.allowFor(gr)); ok {
+			e.RouteService, e.RouteIP, e.RouteCountry = rt.Service, rt.IP, rt.Country
+		}
+	}
+	return e
+}
+
+func (g *Guard) toOK(now time.Time, gr *group) {
+	switch gr.status {
+	case Suspect:
+		if len(gr.frozen) > 0 && gr.reason != NetChanged {
+			g.emit(now, g.event(gr, EvResumed, procs.AppNames(mapValues(gr.frozen)), true))
+		}
+	case Blocked:
+		g.emit(now, g.event(gr, EvUnblocked, gr.names(), true))
+	}
+	gr.status, gr.reason = OK, NoReason
+	g.resume(gr)
+	gr.closing = map[int]time.Time{}
+}
+
+func (g *Guard) toSuspect(now time.Time, gr *group, r Reason) {
+	gr.status, gr.reason, gr.since = Suspect, r, now
+	g.nextCheck = now
+	g.enforce(now) // freeze right now, not on the next tick
+	g.announceFrozen(now, gr)
+}
+
+// announceFrozen tells about the freeze unless it's a routine network-change check.
+func (g *Guard) announceFrozen(now time.Time, gr *group) {
+	if gr.reason == NetChanged {
+		return
+	}
+	g.emit(now, g.event(gr, EvFrozen, procs.AppNames(mapValues(gr.frozen)), len(gr.frozen) > 0))
+}
+
+func (g *Guard) toBlocked(now time.Time, gr *group) {
+	gr.status, gr.since, gr.notifiedKO = Blocked, now, false
+	apps := procs.AppNames(mapValues(gr.frozen))
+	gr.enforceErr = ""
+	gr.failedApps = map[string]string{}
+	for pid, p := range gr.frozen {
+		if err := g.d.Procs.Close(p); err != nil {
+			msg := "close " + p.Name + ": " + err.Error()
+			gr.enforceErr = msg
+			gr.failedApps[p.AppID] = msg
+		} else {
+			delete(g.ownedStops, pid)
+		}
+		gr.closing[pid] = now
+	}
+	gr.frozen = map[int]procs.Proc{}
+	g.emit(now, g.event(gr, EvBlocked, apps, len(apps) > 0))
+}
+
+func (g *Guard) resume(gr *group) {
+	gr.enforceErr = ""
+	gr.failedApps = map[string]string{}
+	resumed := map[int]bool{}
+	for pid, p := range gr.frozen {
+		if err := g.d.Procs.Resume(p); err != nil {
+			msg := "resume " + p.Name + ": " + err.Error()
+			gr.enforceErr = msg
+			gr.failedApps[p.AppID] = msg
+			continue // keep in gr.frozen so the next Step retries Resume
+		}
+		delete(gr.frozen, pid)
+		delete(g.ownedStops, pid)
+		resumed[pid] = true
+	}
+	for i, p := range gr.running {
+		if resumed[p.PID] {
+			gr.running[i].Stopped = false
+			continue
+		}
+		if _, inFrozen := gr.frozen[p.PID]; inFrozen {
+			continue
+		}
+		if p.Stopped && g.ownsStop(p) {
+			if err := g.d.Procs.Resume(p); err != nil {
+				msg := "resume " + p.Name + ": " + err.Error()
+				gr.enforceErr = msg
+				gr.failedApps[p.AppID] = msg
+				continue
+			}
+			gr.running[i].Stopped = false
+			delete(g.ownedStops, p.PID)
+		}
+	}
+}
+
+func (g *Guard) resumeAll() {
+	for _, gr := range g.groups {
+		g.resume(gr)
+	}
+}
+
+// anyAlarm: apps are frozen because something is wrong (not the short freeze at start).
+func (g *Guard) anyAlarm() bool {
+	for _, gr := range g.groups {
+		if gr.status == Suspect && gr.reason != NetChanged && len(gr.frozen) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) ownerOf(p procs.Proc) *group {
+	for _, gr := range g.groups {
+		if len(procs.Filter([]procs.Proc{p}, gr.tgts, g.d.Self)) > 0 {
+			return gr
+		}
+	}
+	return nil
+}
+
+// releaseUntargeted resumes frozen processes that no group claims any more.
+func (g *Guard) releaseUntargeted() {
+	for _, gr := range g.groups {
+		for pid, p := range gr.frozen {
+			if len(procs.Filter([]procs.Proc{p}, gr.tgts, g.d.Self)) == 0 {
+				if err := g.d.Procs.Resume(p); err != nil {
+					g.pendingResume[pid] = p
+					g.enforceErr = "resume " + p.Name + ": " + err.Error()
+				} else {
+					delete(g.ownedStops, pid)
+				}
+				delete(gr.frozen, pid)
+			}
+		}
+	}
+}
+
+func (g *Guard) enforce(now time.Time) {
+	all, err := g.d.Procs.List()
+	if err != nil {
+		g.enforceErr = "list processes: " + err.Error()
+		return
+	}
+	g.enforceErr = ""
+	aliveAll := map[int]bool{}
+	aliveStart := make(map[int]int64, len(all))
+	for _, p := range all {
+		aliveAll[p.PID] = true
+		aliveStart[p.PID] = p.Start
+	}
+	for pid, start := range g.ownedStops {
+		if s, ok := aliveStart[pid]; !ok || s != start {
+			delete(g.ownedStops, pid)
+		}
+	}
+	for pid, p := range g.pendingResume {
+		if !aliveAll[pid] {
+			delete(g.pendingResume, pid)
+			continue
+		}
+		if err := g.d.Procs.Resume(p); err != nil {
+			g.enforceErr = "resume " + p.Name + ": " + err.Error()
+		} else {
+			delete(g.pendingResume, pid)
+			delete(g.ownedStops, pid)
+		}
+	}
+	var tgts []procs.Target
+	groupOf := map[string]*group{}
+	for _, gr := range g.groups {
+		tgts = append(tgts, gr.tgts...)
+		for _, t := range gr.tgts {
+			groupOf[t.ID] = gr
+		}
+	}
+	// One pass over all targets, so a process (or a child) belongs to exactly one group.
+	list := procs.Filter(all, tgts, g.d.Self)
+	if !g.recovered {
+		// If SATOR Gate crashed while apps were frozen, resume only processes frozen
+		// by SATOR Gate (or fall back to resuming list once when InitialOwnedStops is nil).
+		g.recovered = true
+		resumedPIDs := map[int]bool{}
+		if g.d.InitialOwnedStops != nil {
+			for _, p := range all {
+				if start, ok := g.d.InitialOwnedStops[p.PID]; ok && start == p.Start {
+					if err := g.d.Procs.Resume(p); err == nil {
+						delete(g.ownedStops, p.PID)
+						resumedPIDs[p.PID] = true
+					} else {
+						g.pendingResume[p.PID] = p
+					}
+				}
+			}
+		} else {
+			for _, p := range list {
+				if g.d.Procs.Resume(p) == nil {
+					resumedPIDs[p.PID] = true
+				}
+			}
+		}
+		for i := range list {
+			if resumedPIDs[list[i].PID] {
+				list[i].Stopped = false
+			}
+		}
+	}
+
+	for _, gr := range g.groups {
+		gr.running = nil
+	}
+	for _, p := range list {
+		if gr := groupOf[p.AppID]; gr != nil {
+			gr.running = append(gr.running, p)
+		}
+	}
+
+	for _, gr := range g.groups {
+		g.enforceGroup(now, gr)
+	}
+}
+
+func (g *Guard) enforceGroup(now time.Time, gr *group) {
+	if g.paused(now) || gr.status == OK {
+		g.resume(gr)
+		return
+	}
+	alive := map[int]bool{}
+	var started []procs.Proc
+	if gr.status != Blocked {
+		gr.enforceErr = ""
+		gr.failedApps = map[string]string{}
+	}
+	for i, p := range gr.running {
+		alive[p.PID] = true
+		switch gr.status {
+		case Starting, Suspect:
+			// A different start time means the PID went to a new process: freeze that one too.
+			// If a process we froze received an external SIGCONT (!p.Stopped), freeze it again.
+			if f, ok := gr.frozen[p.PID]; !ok || f.Start != p.Start || (p.StopKnown && !p.Stopped) {
+				if !ok && p.StopKnown && p.Stopped && !g.ownsStop(p) {
+					continue // stopped by the user (Ctrl+Z), not by SATOR Gate
+				}
+				if err := g.d.Procs.Freeze(p); err == nil {
+					pFrozen := p
+					if pFrozen.StopKnown {
+						pFrozen.Stopped = true
+					}
+					gr.running[i] = pFrozen
+					gr.frozen[p.PID] = pFrozen
+					g.ownedStops[p.PID] = p.Start
+				} else {
+					msg := "freeze " + p.Name + ": " + err.Error()
+					gr.enforceErr = msg
+					gr.failedApps[p.AppID] = msg
+				}
+			}
+		case Blocked:
+			if t, ok := gr.closing[p.PID]; ok {
+				if now.Sub(t) >= g.cfg.CloseTimeout.D() {
+					if err := g.d.Procs.Kill(p); err != nil {
+						msg := "kill " + p.Name + ": " + err.Error()
+						gr.enforceErr = msg
+						gr.failedApps[p.AppID] = msg
+					} else {
+						delete(gr.failedApps, p.AppID)
+					}
+				}
+				continue
+			}
+			// Started while blocked: nothing to save yet, so no polite close.
+			if err := g.d.Procs.Kill(p); err != nil {
+				msg := "kill " + p.Name + ": " + err.Error()
+				gr.enforceErr = msg
+				gr.failedApps[p.AppID] = msg
+			} else {
+				gr.closing[p.PID] = now
+				started = append(started, p)
+			}
+		}
+	}
+	for pid := range gr.frozen {
+		if !alive[pid] {
+			delete(gr.frozen, pid)
+		}
+	}
+	for pid := range gr.closing {
+		if !alive[pid] {
+			delete(gr.closing, pid)
+		}
+	}
+	if gr.status == Blocked {
+		aliveApps := map[string]bool{}
+		for _, p := range gr.running {
+			aliveApps[p.AppID] = true
+		}
+		for appID := range gr.failedApps {
+			if !aliveApps[appID] {
+				delete(gr.failedApps, appID)
+			}
+		}
+		if len(gr.failedApps) == 0 {
+			gr.enforceErr = ""
+		}
+	}
+	if len(started) > 0 {
+		g.emit(now, g.event(gr, EvKilledNew, procs.AppNames(started), !gr.notifiedKO))
+		gr.notifiedKO = true
+	}
+}
+
+func (g *Guard) save() error {
+	if g.d.ConfigReadOnly {
+		return errConfigReadOnly
+	}
+	if g.d.SaveConfig != nil {
+		return g.d.SaveConfig(g.cfg.Clone())
+	}
+	return nil
+}
+
+// ---- actions from the menu, the panel and the CLI ----
+
+// apply swaps in an edited config and re-checks everything against it.
+// When save is true, persisting to disk happens first so a write failure never
+// leaves in-memory state out of sync with disk.
+func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
+	prev := g.cfg
+	if save {
+		if g.d.ConfigReadOnly {
+			return errConfigReadOnly
+		}
+		if g.d.SaveConfig != nil {
+			if err := g.d.SaveConfig(c.Clone()); err != nil {
+				return err
+			}
+		}
+	}
+	netChanged := prev == nil ||
+		prev.SplitMode != c.SplitMode ||
+		prev.RouteCheck != c.RouteCheck ||
+		prev.CheckIPv6 != c.CheckIPv6 ||
+		prev.DNSCheck != c.DNSCheck ||
+		prev.MinAgree != c.MinAgree ||
+		!slices.Equal(prev.IPServices, c.IPServices) ||
+		!slices.Equal(prev.IPv6Services, c.IPv6Services)
+	if resumed := g.setConfig(c); len(resumed) > 0 {
+		g.emit(now, Event{Kind: EvResumed, IP: g.ip, Country: g.country, Apps: procs.AppNames(resumed), Notify: true})
+	}
+	g.releaseUntargeted()
+	if !c.IPIntelCheck {
+		g.intel = IntelInfo{}
+		g.intelWarned = ""
+	} else if prev != nil && !prev.IPIntelCheck && c.IPIntelCheck {
+		g.nextCheck = now
+	}
+	if c.IPIntelMode != "warn" {
+		g.intelWarned = ""
+	}
+	if netChanged {
+		// Drop cached measurements from the previous routing mode/service set so
+		// they can never authorize apps under the new policy before a fresh probe.
+		g.clearMeasurements()
+		g.invalidateProbe(now)
+		if !g.paused(now) {
+			for _, gr := range g.groups {
+				if gr.status == OK {
+					gr.status, gr.reason, gr.since = Suspect, NetChanged, now
+				}
+			}
+		}
+	}
+	g.maybeWarnIntel(now)
+	g.reevaluateAll(now)
+	g.enforce(now)
+	return nil
+}
+
+// SetIntel updates cached IP intelligence asynchronously once background enrichment
+// finishes, re-evaluating warn/block policies immediately when applicable.
+func (g *Guard) SetIntel(now time.Time, ip string, info IntelInfo) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.offline || g.ip == "" || g.ip != ip {
+		return
+	}
+	g.intel = info
+	if g.cfg.IPIntelCheck && (g.cfg.IPIntelMode == "warn" || g.cfg.IPIntelMode == "block") {
+		g.maybeWarnIntel(now)
+		g.reevaluateAll(now)
+		g.enforce(now)
+	}
+	g.publish(now)
+}
+
+func (g *Guard) currentIPConfirmed() bool {
+	if g.ip == "" || len(g.others) > 0 {
+		return false
+	}
+	if g.cfg.SplitMode {
+		return g.votes >= g.splitNeed()
+	}
+	return g.votes >= g.cfg.Need()
+}
+
+// SetConfig applies an edited config.yaml. When a previously damaged config.yaml
+// is repaired on disk and parses cleanly again, read-only protection is lifted.
+func (g *Guard) SetConfig(now time.Time, c *config.Config) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	g.d.ConfigReadOnly = false
+	_ = g.apply(now, c, false)
+}
+
+// Update changes the config from the menu or the panel and saves it.
+func (g *Guard) Update(now time.Time, fn func(*config.Config)) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	c := g.cfg.Clone()
+	fn(c)
+	return g.apply(now, c, true)
+}
+
+func (g *Guard) AllowCurrentIP(now time.Time) bool {
+	ok, _ := g.allowCurrentIP(now)
+	return ok
+}
+
+func (g *Guard) AllowCurrentIPErr(now time.Time) error {
+	_, err := g.allowCurrentIP(now)
+	return err
+}
+
+func (g *Guard) allowCurrentIP(now time.Time) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	if g.ip == "" {
+		return false, errors.New("no current IP to allow")
+	}
+	if !g.currentIPConfirmed() {
+		return false, errors.New("current IP is unconfirmed or services disagree")
+	}
+	c := g.cfg.Clone()
+	added := c.Allow.AddIP(g.ip)
+	if g.ip6 != "" && len(g.ip6Others) == 0 && !c.SplitMode && c.Allow.AddIP(g.ip6) {
+		added = true
+	}
+	if !added {
+		return false, nil
+	}
+	c.AllowInitialized = true
+	if err := g.apply(now, c, true); err != nil {
+		return false, err
+	}
+	g.emit(now, Event{Kind: EvAllowedIP, IP: g.ip, Country: g.country})
+	return true, nil
+}
+
+func (g *Guard) AllowCurrentCountry(now time.Time) bool {
+	ok, _ := g.allowCurrentCountry(now)
+	return ok
+}
+
+func (g *Guard) AllowCurrentCountryErr(now time.Time) error {
+	_, err := g.allowCurrentCountry(now)
+	return err
+}
+
+func (g *Guard) allowCurrentCountry(now time.Time) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	if g.country == "" {
+		return false, errors.New("no current country to allow")
+	}
+	if !g.currentIPConfirmed() {
+		return false, errors.New("current IP is unconfirmed or services disagree")
+	}
+	c := g.cfg.Clone()
+	added := c.Allow.AddCountry(g.country)
+	if g.ip6 != "" && len(g.ip6Others) == 0 && !c.SplitMode && g.cc6 != "" && c.Allow.AddCountry(g.cc6) {
+		added = true
+	}
+	if !added {
+		return false, nil
+	}
+	c.AllowInitialized = true
+	if err := g.apply(now, c, true); err != nil {
+		return false, err
+	}
+	g.emit(now, Event{Kind: EvAllowedCountry, IP: g.ip, Country: g.country})
+	return true, nil
+}
+
+// TrustCurrentNetwork marks the local network SATOR Gate is on as trusted.
+func (g *Guard) TrustCurrentNetwork(now time.Time, name string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	if g.netID == "" || g.trusted() {
+		return false
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = g.netID
+	}
+	c := g.cfg.Clone()
+	c.TrustedNetworks = append(c.TrustedNetworks, config.TrustedNetwork{Name: name, ID: g.netID})
+	if err := g.apply(now, c, true); err != nil {
+		return false
+	}
+	g.emit(now, Event{Kind: EvTrusted, Network: name})
+	return true
+}
+
+// ToggleApp turns a built-in preset on or off.
+func (g *Guard) ToggleApp(now time.Time, id string) error {
+	return g.Update(now, func(c *config.Config) {
+		if i := slices.Index(c.Apps, id); i >= 0 {
+			c.Apps = slices.Delete(c.Apps, i, i+1)
+		} else {
+			c.Apps = append(c.Apps, id)
+		}
+	})
+}
+
+// Pause stops protecting for d (Forever = until restart).
+func (g *Guard) Pause(now time.Time, d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	if d == Forever {
+		g.pausedUntil = now.AddDate(100, 0, 0)
+	} else {
+		g.pausedUntil = now.Add(d)
+	}
+	for _, gr := range g.groups {
+		gr.status, gr.reason = OK, NoReason
+		g.resume(gr)
+		gr.closing = map[int]time.Time{}
+	}
+	g.emit(now, Event{Kind: EvPaused, Dur: d})
+}
+
+func (g *Guard) Unpause(now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer g.publish(now)
+	if g.pausedUntil.IsZero() {
+		return
+	}
+	g.pausedUntil = time.Time{}
+	g.emit(now, Event{Kind: EvUnpaused})
+	g.nextCheck = now
+	g.reevaluateAll(now)
+}
+
+// CheckNow re-checks the IP on the next step.
+func (g *Guard) CheckNow(now time.Time) {
+	g.mu.Lock()
+	g.nextCheck = now
+	g.mu.Unlock()
+}
+
+// Shutdown un-freezes everything; called on exit.
+func (g *Guard) Shutdown() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.resumeAll()
+	for pid, p := range g.pendingResume {
+		if g.d.Procs.Resume(p) == nil {
+			delete(g.pendingResume, pid)
+			delete(g.ownedStops, pid)
+		}
+	}
+}
+
+func (g *Guard) Snapshot(now time.Time) Snapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.snapshot(now)
+}
+
+func mapValues(m map[int]procs.Proc) []procs.Proc {
+	out := make([]procs.Proc, 0, len(m))
+	for _, p := range m {
+		out = append(out, p)
+	}
+	return out
+}

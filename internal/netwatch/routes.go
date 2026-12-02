@@ -1,0 +1,175 @@
+package netwatch
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sator/sator-gate/internal/config"
+)
+
+// RouteTarget is an AI endpoint exposing Cloudflare /cdn-cgi/trace so SATOR Gate
+// can verify which egress IP the AI service itself observes.
+type RouteTarget struct {
+	Service string
+	URL     string
+}
+
+// RouteCheck is one AI service route observation.
+type RouteCheck struct {
+	Service string `json:"service"`
+	IP      string `json:"ip"`
+	Country string `json:"country,omitempty"`
+	Error   bool   `json:"error,omitempty"`
+}
+
+var DefaultRouteTargets = []RouteTarget{
+	{Service: "Claude", URL: "https://claude.ai/cdn-cgi/trace"},
+	{Service: "ChatGPT", URL: "https://chatgpt.com/cdn-cgi/trace"},
+	{Service: "Perplexity", URL: "https://www.perplexity.ai/cdn-cgi/trace"},
+}
+
+// TargetsForApps returns DefaultRouteTargets plus extra Cloudflare trace endpoints
+// (Kimi, Grok) when the corresponding app IDs or names are enabled.
+func TargetsForApps(ids []string) []RouteTarget {
+	out := append([]RouteTarget(nil), DefaultRouteTargets...)
+	var wantKimi, wantGrok bool
+	for _, raw := range ids {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case id == "kimi" || id == "kimi code" || strings.Contains(id, "/.kimi-code/"):
+			wantKimi = true
+		case id == "grok" || strings.Contains(id, "/grok.app/"):
+			wantGrok = true
+		}
+	}
+	if wantKimi {
+		out = append(out, RouteTarget{Service: "Kimi", URL: "https://www.kimi.com/cdn-cgi/trace"})
+	}
+	if wantGrok {
+		out = append(out, RouteTarget{Service: "Grok", URL: "https://grok.com/cdn-cgi/trace"})
+	}
+	return out
+}
+
+// TargetsForConfig builds the AI route target list from enabled built-in and custom apps.
+func TargetsForConfig(apps []string, custom []config.CustomApp) []RouteTarget {
+	ids := make([]string, 0, len(apps)+len(custom)*2)
+	ids = append(ids, apps...)
+	for _, a := range custom {
+		ids = append(ids, a.Name)
+		ids = append(ids, a.Match...)
+	}
+	return TargetsForApps(ids)
+}
+
+// CheckRoutes queries each AI trace endpoint concurrently using the current
+// system proxy settings and without keep-alive reuse.
+func CheckRoutes(ctx context.Context, targets []RouteTarget, timeout time.Duration) []RouteCheck {
+	if len(targets) == 0 {
+		targets = DefaultRouteTargets
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	c := client(SystemProxy(), timeout, "tcp")
+	out := make([]RouteCheck, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, t RouteTarget) {
+			defer wg.Done()
+			res := RouteCheck{Service: t.Service, Error: true}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
+			if err != nil {
+				out[idx] = res
+				return
+			}
+			req.Header.Set("User-Agent", "curl/8.7.1")
+			resp, err := c.Do(req)
+			if err != nil {
+				out[idx] = res
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				out[idx] = res
+				return
+			}
+			b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if err != nil {
+				out[idx] = res
+				return
+			}
+			ip, loc := parseTrace(string(b))
+			if ip == "" {
+				out[idx] = res
+				return
+			}
+			out[idx] = RouteCheck{Service: t.Service, IP: ip, Country: loc}
+		}(i, tgt)
+	}
+	wg.Wait()
+	return out
+}
+
+// ConsensusRouteIP summarizes successful AI route checks. It returns the dominant IP,
+// its country (if reported), how many AI endpoints agreed on it, and any differing IPs.
+func ConsensusRouteIP(routes []RouteCheck) (ip, country string, votes int, others []string) {
+	counts := map[string]int{}
+	countries := map[string]string{}
+	for _, r := range routes {
+		if r.Error || r.IP == "" {
+			continue
+		}
+		counts[r.IP]++
+		if r.Country != "" && countries[r.IP] == "" {
+			countries[r.IP] = r.Country
+		}
+	}
+	for addr, n := range counts {
+		if n > votes || (n == votes && addr < ip) {
+			ip, votes = addr, n
+		}
+	}
+	if ip == "" {
+		return "", "", 0, nil
+	}
+	country = countries[ip]
+	for addr := range counts {
+		if addr != ip {
+			others = append(others, addr)
+		}
+	}
+	sort.Strings(others)
+	return ip, country, votes, others
+}
+
+func parseTrace(body string) (ip, loc string) {
+	sc := bufio.NewScanner(strings.NewReader(body))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "ip":
+			if a, err := netip.ParseAddr(v); err == nil {
+				ip = a.String()
+			}
+		case "loc":
+			v = strings.ToUpper(v)
+			if len(v) == 2 && isLetters(v) && v != "XX" && v != "T1" {
+				loc = v
+			}
+		}
+	}
+	return ip, loc
+}
