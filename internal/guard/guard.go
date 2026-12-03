@@ -79,16 +79,24 @@ type RouteResult struct {
 
 // IntelInfo summarizes anti-ban IP reputation and timezone alignment for the active egress IP.
 type IntelInfo struct {
-	ISP           string `json:"isp,omitempty"`
-	ASN           string `json:"asn,omitempty"`
-	Source        string `json:"source,omitempty"`
-	Hosting       bool   `json:"hosting,omitempty"`
-	Risk          string `json:"risk,omitempty"`       // low, medium, high, unknown
-	RiskReason    string `json:"riskReason,omitempty"` // sanctioned, datacenter, tz_mismatch, lookup_failed
-	IPTimezone    string `json:"ipTimezone,omitempty"`
-	LocalTimezone string `json:"localTimezone,omitempty"`
-	TZMismatch    bool   `json:"tzMismatch,omitempty"`
-	TZDiffHours   int    `json:"tzDiffHours,omitempty"`
+	ISP           string  `json:"isp,omitempty"`
+	ASN           string  `json:"asn,omitempty"`
+	Source        string  `json:"source,omitempty"`
+	Hosting       bool    `json:"hosting,omitempty"`
+	NetworkType   string  `json:"networkType,omitempty"`
+	IsVPN         bool    `json:"isVpn,omitempty"`
+	IsProxy       bool    `json:"isProxy,omitempty"`
+	IsTor         bool    `json:"isTor,omitempty"`
+	IsAbuser      bool    `json:"isAbuser,omitempty"`
+	AbuseScore    float64 `json:"abuseScore,omitempty"`
+	TrustScore    int     `json:"trustScore,omitempty"`
+	TrustLevel    string  `json:"trustLevel,omitempty"`
+	Risk          string  `json:"risk,omitempty"`       // low, medium, high, unknown
+	RiskReason    string  `json:"riskReason,omitempty"` // sanctioned, datacenter, tor, proxy, abuser, vpn, tz_mismatch, lookup_failed
+	IPTimezone    string  `json:"ipTimezone,omitempty"`
+	LocalTimezone string  `json:"localTimezone,omitempty"`
+	TZMismatch    bool    `json:"tzMismatch,omitempty"`
+	TZDiffHours   int     `json:"tzDiffHours,omitempty"`
 }
 
 type ProbeResult struct {
