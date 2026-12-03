@@ -51,6 +51,11 @@ type Server struct {
 
 	extLastSeen atomic.Int64 // unix nanoseconds of the latest GET /ext/v1/state
 
+	scanMu     sync.Mutex
+	scanAt     time.Time
+	scanCounts map[string]int
+	scanNames  map[string][]string
+
 	leakMu      sync.Mutex
 	leakRunning bool
 	leakReport  *app.LeakReport
@@ -339,6 +344,50 @@ func panelStatus(s guard.Snapshot) string {
 	return [...]string{"starting", "ok", "frozen", "blocked"}[s.Status]
 }
 
+// scanDisabledPresets detects running built-in presets that are not yet enabled in config,
+// cached briefly so 1-second UI polling stays cheap.
+func (s *Server) scanDisabledPresets(now time.Time, enabled []string) (map[string]int, map[string][]string) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if now.Sub(s.scanAt) < 2*time.Second && s.scanCounts != nil {
+		return s.scanCounts, s.scanNames
+	}
+	ctrl := s.Procs
+	if ctrl == nil {
+		ctrl = procs.New()
+	}
+	all, err := ctrl.List()
+	counts := map[string]int{}
+	names := map[string][]string{}
+	if err == nil {
+		var targets []procs.Target
+		for _, p := range procs.Presets {
+			if !slices.Contains(enabled, p.ID) {
+				targets = append(targets, procs.Target{ID: p.ID, Name: p.Name, Rule: p.Rule()})
+			}
+		}
+		if len(targets) > 0 {
+			seen := map[string]map[string]bool{}
+			for _, pr := range procs.Filter(all, targets, os.Getpid()) {
+				counts[pr.AppID]++
+				if nm := strings.TrimSpace(pr.Name); nm != "" {
+					if seen[pr.AppID] == nil {
+						seen[pr.AppID] = map[string]bool{}
+					}
+					if !seen[pr.AppID][nm] && len(names[pr.AppID]) < 6 {
+						seen[pr.AppID][nm] = true
+						names[pr.AppID] = append(names[pr.AppID], nm)
+					}
+				}
+			}
+		}
+	}
+	s.scanAt = now
+	s.scanCounts = counts
+	s.scanNames = names
+	return counts, names
+}
+
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	now := time.Now()
 	snap := s.G.Snapshot(now)
@@ -357,6 +406,15 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 			if !procSeen[p.AppID][name] && len(procNames[p.AppID]) < 6 {
 				procSeen[p.AppID][name] = true
 				procNames[p.AppID] = append(procNames[p.AppID], name)
+			}
+		}
+	}
+	if disCounts, disNames := s.scanDisabledPresets(now, cfg.Apps); len(disCounts) > 0 {
+		for id, cnt := range disCounts {
+			if !running[id] && cnt > 0 {
+				running[id] = true
+				procCount[id] = cnt
+				procNames[id] = disNames[id]
 			}
 		}
 	}

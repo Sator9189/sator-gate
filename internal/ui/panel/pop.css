@@ -36,12 +36,13 @@
 }
 * { box-sizing: border-box; margin: 0; }
 html, body { background: transparent; }
+body { background: var(--tint); }
 html.win body { background: var(--solid); }
 body { font: 14px/1.45 var(--sans); color: var(--text); -webkit-user-select: none; user-select: none; cursor: default; overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
 body::-webkit-scrollbar { display: none; }
 button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
 
-.pop { padding: 14px; background: var(--tint); min-height: 100vh; }
+.pop { padding: 14px; }
 html.win .pop { background: none; }
 .pop.in > * { animation: rise .32s var(--ease) both; }
 .pop.in > *:nth-child(2) { animation-delay: .03s; }

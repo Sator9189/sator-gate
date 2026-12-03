@@ -114,6 +114,23 @@ func TestFilterSkipsOwnChildren(t *testing.T) {
 	}
 }
 
+func TestSkipsChromeNativeHostAndMatchesKimiApp(t *testing.T) {
+	claude, ok := PresetByID("claude")
+	if !ok {
+		t.Fatal("claude preset missing")
+	}
+	if claude.Darwin.Match(Proc{Name: "chrome-native-host", Path: "/Applications/Claude.app/Contents/Helpers/chrome-native-host"}) {
+		t.Fatal("chrome-native-host must not match claude preset when Claude.app is closed")
+	}
+	kimi, ok := PresetByID("kimi")
+	if !ok {
+		t.Fatal("kimi preset missing")
+	}
+	if !kimi.Darwin.Match(Proc{Name: "Kimi Code", Path: "/Applications/Kimi Code.app/Contents/MacOS/Kimi Code"}) {
+		t.Fatal("kimi preset must match /Applications/Kimi Code.app/")
+	}
+}
+
 func TestTargetsDeduplicatesPresetsAndCustom(t *testing.T) {
 	cfg := config.Default()
 	cfg.Apps = []string{"claude", "antigravity", "kimi", "antigravity"}

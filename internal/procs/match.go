@@ -85,8 +85,8 @@ var Presets = []Preset{
 		Windows: Rule{Names: []string{"Antigravity"}},
 		Linux:   Rule{Names: []string{"antigravity"}}},
 	{ID: "kimi", Name: "Kimi Code",
-		Darwin:  Rule{Names: []string{"kimi"}, Paths: []string{"/.kimi-code/"}, Args: []string{"kimi"}},
-		Windows: Rule{Names: []string{"kimi"}},
+		Darwin:  Rule{Names: []string{"kimi"}, Paths: []string{"/Kimi Code.app/", "/Kimi.app/", "/.kimi-code/"}, Args: []string{"kimi"}},
+		Windows: Rule{Names: []string{"kimi", "Kimi Code"}},
 		Linux:   Rule{Names: []string{"kimi"}, Paths: []string{"/.kimi-code/"}, Args: []string{"kimi"}}},
 	{ID: "perplexity", Name: "Perplexity",
 		Darwin:  Rule{Paths: []string{"/Perplexity.app/"}},
@@ -167,6 +167,11 @@ func trimExe(s string) string { return strings.TrimSuffix(strings.ToLower(s), ".
 
 func (r Rule) Match(p Proc) bool {
 	name := trimExe(p.Name)
+	// Browser native-messaging bridges (e.g. Claude.app/.../chrome-native-host)
+	// stay alive inside Chrome even when the desktop app itself is closed.
+	if name == "chrome-native-host" || name == "chrome_crashpad_handler" {
+		return false
+	}
 	for _, n := range r.Names {
 		if name == trimExe(n) {
 			return true

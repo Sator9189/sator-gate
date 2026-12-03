@@ -62,6 +62,7 @@ const L = {
     lost_conn: "Связь с SATOR Gate потеряна", cfg_ro: "config.yaml повреждён", enforce_err: "Ошибка паузы процесса",
     trusted: "Доверенная сеть", close_in: "закрою через", sec: "сек", s: "с",
     protect: "Защищаю", frozen_l: "На паузе", none: "Защищаемые приложения не запущены", none_set: "Приложения не выбраны.", choose: "Выбрать",
+    unprotected_l: "Запущены, но без защиты",
     running: "работает", frozen: "пауза", blocked: "закрыто", app_err: "ошибка паузы",
     pause: "Пауза", check: "Проверить IP", trust: "Эта сеть\nдоверенная", trusted_a: "Сеть\nдоверенная", panel: "Панель",
     p15: "15 мин", p60: "1 час", pF: "До перезапуска", unpause: "Включить защиту",
@@ -98,6 +99,7 @@ const L = {
     lost_conn: "Connection to SATOR Gate lost", cfg_ro: "config.yaml damaged", enforce_err: "Process pause error",
     trusted: "Trusted network", close_in: "closing in", sec: "sec", s: "s",
     protect: "Protecting", frozen_l: "Paused", none: "No protected apps are running", none_set: "No apps selected.", choose: "Choose",
+    unprotected_l: "Running, not protected",
     running: "running", frozen: "paused", blocked: "closed", app_err: "pause error",
     pause: "Pause", check: "Check IP", trust: "Trust this\nnetwork", trusted_a: "Trusted\nnetwork", panel: "Panel",
     p15: "15 min", p60: "1 hour", pF: "Until restart", unpause: "Turn protection on",
@@ -415,11 +417,15 @@ function hero() {
 
 function apps() {
   const run = S.apps.filter((a) => a.enabled && a.running);
+  const unprot = !S.onboarding?.pending ? S.apps.filter((a) => !a.enabled && a.running && !a.browser && !a.custom) : [];
   const extPaused = S.extActive && !S.paused && (S.status === "frozen" || S.status === "blocked");
   const frozen = run.some((a) => a.status === "frozen") || extPaused;
+  const unprotHtml = unprot.length
+    ? `<div class="lbl">${t("unprotected_l")}</div><div class="apps">${unprot.map((a) => `<button class="sug" data-op="toggle_app" data-app="${esc(a.id)}"><span class="av" style="${avatar(a.name)}">${appGlyph(a, 16)}</span>${esc(a.name)} <span>+</span></button>`).join("")}</div>`
+    : "";
   if (!run.length && !S.extActive) {
     const any = S.apps.some((a) => a.enabled);
-    return `<div class="lbl">${t("behind")}</div><div class="none">${any ? t("none") : `${t("none_set")} <button data-panel="apps">${t("choose")}</button>`}</div>`;
+    return `<div class="lbl">${t("behind")}</div><div class="none">${any ? t("none") : `${t("none_set")} <button data-panel="apps">${t("choose")}</button>`}</div>${unprotHtml}`;
   }
   const chip = (a) => {
     const st = a.status === "frozen" ? "frozen" : (a.status === "blocked" || a.status === "error") ? "blocked" : "ok";
@@ -430,7 +436,7 @@ function apps() {
   if (S.extActive) {
     list.push(`<span class="app ${extPaused ? "frozen" : "ok"}"><span class="av" style="${avatar("ChromeExt")}">${pxAppIcon("ext", 18)}</span>${esc(t("ext_chip"))} <span class="s">${extPaused ? t("frozen") : t("ext_on")}</span></span>`);
   }
-  return `<div class="lbl">${t("behind")}${frozen ? ` · ${t("frozen_l").toLowerCase()}` : ""}</div><div class="apps">${list.join("")}</div>`;
+  return `<div class="lbl">${t("behind")}${frozen ? ` · ${t("frozen_l").toLowerCase()}` : ""}</div><div class="apps">${list.join("")}</div>${unprotHtml}`;
 }
 
 function actions() {
@@ -472,7 +478,8 @@ function render() {
 // Tell the native window how tall the content is.
 let lastH = 0;
 function fit() {
-  const h = Math.ceil(document.getElementById("pop").scrollHeight);
+  const el = document.getElementById("pop");
+  const h = Math.ceil(el.getBoundingClientRect().height || el.offsetHeight);
   if (h !== lastH) {
     lastH = h;
     native({ op: "resize", height: h });
