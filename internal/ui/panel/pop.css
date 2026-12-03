@@ -121,6 +121,12 @@ svg.px { display: block; flex: none; shape-rendering: crispEdges; }
 .sc-isp { font: 500 11.5px/1.3 var(--mono); color: rgb(244 246 250 / .72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .tz-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; font: 500 11px/1.2 var(--mono); background: #3D2E1E; color: #FFD58A; box-shadow: 0 0 0 1px rgb(224 165 58 / .36) inset; }
 .tz-pill::before { content: ""; width: 5px; height: 5px; flex: none; background: #E0A53A; }
+.trust-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; font: 600 11px/1.2 var(--mono); transition: filter .15s; }
+.trust-pill:hover { filter: brightness(1.12); }
+.trust-pill::before { content: ""; width: 5px; height: 5px; flex: none; background: currentColor; }
+.trust-pill.ok { background: #1E3A2D; color: #8EE2B2; box-shadow: 0 0 0 1px rgb(76 195 138 / .35) inset; }
+.trust-pill.warn { background: #3D2E1E; color: #FFD58A; box-shadow: 0 0 0 1px rgb(224 165 58 / .36) inset; }
+.trust-pill.bad { background: #432428; color: #FFB4AA; box-shadow: 0 0 0 1px rgb(255 150 138 / .38) inset; }
 .ip { font: 600 27px/1.1 var(--mono); letter-spacing: -.03em; margin-top: 5px; -webkit-user-select: text; user-select: text; cursor: text; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .ip.small { font-size: 19px; }
 .count { display: flex; align-items: center; gap: 10px; margin-top: 12px; }

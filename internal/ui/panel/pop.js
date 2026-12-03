@@ -54,7 +54,8 @@ const L = {
     allowed: "разрешено", not_allowed: "не разрешено", offline: "Нет интернета", checking: "Проверяю…",
     v6_none: "IPv6 закрыт", v6_unverified: "IPv6 не проверен", v6: "IPv6", dns_ok: "DNS в той же стране", dns_leak: "DNS мимо VPN", others: "Другой IP у части сервисов",
     route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", split_tag: "Раздельный туннель", direct_l: "Прямой",
-    ip_clean: "Провайдер (ISP)", ip_unknown: "Провайдер: нет данных", ip_dc: "Датацентр", ip_risk: "Риск бана", tz_warn: "Часовой пояс",
+    ip_clean: "Провайдер (ISP)", ip_unknown: "Провайдер: нет данных", ip_dc: "Датацентр", ip_risk: "Риск бана", tz_warn: "Часовой пояс", tz_ok: "Часовой пояс ок",
+    trust_pill: "Доверие {n}/100", trust_title: "Открыть полный анализ доверия IP для ИИ",
     tz_badge_mac: "Пояс Mac {d}ч от IP", tz_badge_sys: "Пояс {d}ч от IP",
     tz_title: "Часовой пояс системы расходится со страной IP, сайты ИИ это видят",
     ext_chip: "Chrome · вкладки ИИ", ext_on: "на связи",
@@ -91,7 +92,8 @@ const L = {
     allowed: "allowed", not_allowed: "not allowed", offline: "No internet", checking: "Checking…",
     v6_none: "IPv6 is off", v6_unverified: "IPv6 unverified", v6: "IPv6", dns_ok: "DNS in the same country", dns_leak: "DNS bypasses the VPN", others: "Some services see another IP",
     route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", split_tag: "Split tunnel", direct_l: "Direct",
-    ip_clean: "ISP", ip_unknown: "ISP: no data", ip_dc: "Datacenter", ip_risk: "High risk", tz_warn: "Timezone",
+    ip_clean: "ISP", ip_unknown: "ISP: no data", ip_dc: "Datacenter", ip_risk: "High risk", tz_warn: "Timezone", tz_ok: "Timezone aligned",
+    trust_pill: "Trust {n}/100", trust_title: "Open full AI IP trust breakdown",
     tz_badge_mac: "TZ {d}h vs IP", tz_badge_sys: "TZ {d}h vs IP",
     tz_title: "System timezone differs from the IP country; AI sites can see this",
     ext_chip: "Chrome · AI tabs", ext_on: "active",
@@ -362,8 +364,13 @@ function hero() {
   const tzBadge = !S.offline && intel.tzMismatch
     ? `<span class="tz-pill" title="${esc(t("tz_title"))}">${esc(t(tzKey).replace("{d}", `${tzSign}${tzDiff}`))}</span>`
     : "";
-  const metaRow = ispRaw || tzBadge
-    ? `<div class="sc-meta">${ispRaw ? `<span class="sc-isp" title="${esc(ispRaw)}">${esc(ispRaw)}</span>` : ""}${tzBadge}</div>`
+  const trustKnown = !S.offline && S.settings.ip_intel_check && intel.trustLevel && intel.trustLevel !== "unknown";
+  const trustCls = intel.trustLevel === "high" ? "ok" : intel.trustLevel === "medium" ? "warn" : "bad";
+  const trustPill = trustKnown
+    ? `<button class="trust-pill ${trustCls}" data-panel="leaks" title="${esc(t("trust_title"))}">${esc(t("trust_pill").replace("{n}", intel.trustScore))}</button>`
+    : "";
+  const metaRow = ispRaw || tzBadge || trustPill
+    ? `<div class="sc-meta">${ispRaw ? `<span class="sc-isp" title="${esc(ispRaw)}">${esc(ispRaw)}</span>` : ""}${trustPill}${tzBadge}</div>`
     : "";
   const tags = [];
   // The reason is already under the headline of the scene.
@@ -393,7 +400,9 @@ function hero() {
     else if (S.intel.risk === "unknown") tags.push(`<span class="tag warn">${t("ip_unknown")}</span>`);
     else if (S.intel.isp) tags.push(`<span class="tag good">${t("ip_clean")}</span>`);
     if (S.intel.tzMismatch) {
-      tags.push(`<span class="tag warn">${t("tz_warn")}: ${tzSign}${tzDiff}h</span>`);
+      tags.push(`<span class="tag warn">${t("tz_warn")}: ${tzSign}${tzDiff}${S.lang === "en" ? "h" : "ч"}</span>`);
+    } else if (S.intel.risk !== "unknown") {
+      tags.push(`<span class="tag good">${t("tz_ok")}</span>`);
     }
   }
   if (S.configReadOnly) tags.push(`<span class="tag warn">${t("cfg_ro")}</span>`);
