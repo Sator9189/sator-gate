@@ -184,10 +184,11 @@ type Guard struct {
 	known                   bool // at least one check finished
 	lastFP                  string
 	nextCheck               time.Time
-	probing                 bool
-	probeGen                uint64
-	probeStarted            time.Time
-	pausedUntil  time.Time
+	probing         bool
+	probeGen        uint64
+	probeStarted    time.Time
+	transientMisses int
+	pausedUntil     time.Time
 	recovered    bool
 	lastStep     time.Time
 	dnsWarned    string
@@ -399,6 +400,7 @@ func (g *Guard) Step(now time.Time) {
 		if g.lastFP != "" {
 			g.emit(now, Event{Kind: EvNetChanged})
 			g.clearMeasurements()
+			g.transientMisses = 0
 			if g.cfg.FreezeOnNetworkChange && !g.paused(now) {
 				for _, gr := range g.groups {
 					if gr.status == OK {
@@ -482,6 +484,15 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	}
 
 	if r.Err != nil {
+		// Anti-flap on unchanged tunnel: when all groups are already OK and the
+		// network fingerprint has not changed, tolerate one transient timeout and
+		// schedule an immediate 2s retry before freezing apps.
+		if g.allOK() && !g.paused(now) && g.cfg.BlockWhenOffline && g.transientMisses == 0 {
+			g.transientMisses++
+			g.nextCheck = now.Add(2 * time.Second)
+			return
+		}
+		g.transientMisses = 0
 		if !g.offline {
 			g.emit(now, Event{Kind: EvOffline})
 		}
@@ -503,6 +514,26 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		}
 		return
 	}
+
+	// Same anti-flap rule for a single unconfirmed poll on an unchanged tunnel
+	// (no foreign IP, no split-IP conflict): retry quickly in 2s before freezing.
+	if g.allOK() && !g.paused(now) && len(r.Others) == 0 && (r.IP == "" || r.IP == g.ip) && g.transientMisses == 0 {
+		need := g.cfg.Need()
+		if g.cfg.SplitMode {
+			n := len(r.Routes)
+			if n > 0 {
+				need = min(max(1, g.cfg.MinAgree), n)
+			} else {
+				need = max(1, g.cfg.MinAgree)
+			}
+		}
+		if r.Votes < need {
+			g.transientMisses++
+			g.nextCheck = now.Add(2 * time.Second)
+			return
+		}
+	}
+	g.transientMisses = 0
 
 	if g.offline {
 		g.emit(now, Event{Kind: EvOnline, IP: r.IP, Country: r.Country})
@@ -544,6 +575,18 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	}
 	g.maybeWarnIntel(now)
 	g.reevaluateAll(now)
+}
+
+func (g *Guard) allOK() bool {
+	if len(g.groups) == 0 {
+		return false
+	}
+	for _, gr := range g.groups {
+		if gr.status != OK {
+			return false
+		}
+	}
+	return true
 }
 
 func (g *Guard) splitNeed() int {

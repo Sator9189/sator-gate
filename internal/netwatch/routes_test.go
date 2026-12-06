@@ -57,18 +57,33 @@ func TestConsensusRouteIP(t *testing.T) {
 }
 
 func TestTargetsForAppsAndConfig(t *testing.T) {
+	// Empty list falls back to all 3 default targets.
+	all := TargetsForApps(nil)
+	if len(all) != 3 {
+		t.Fatalf("expected 3 default targets for empty ids, got %+v", all)
+	}
+
+	// Only Claude + Cursor -> only Claude route (no wasted ChatGPT/Perplexity probes).
 	base := TargetsForApps([]string{"claude", "cursor"})
-	if len(base) != 3 {
-		t.Fatalf("expected 3 default targets, got %+v", base)
+	if len(base) != 1 || base[0].Service != "Claude" {
+		t.Fatalf("expected only Claude target, got %+v", base)
 	}
 
+	// Non-trace apps only (Antigravity + Cursor) -> fallback to Claude + ChatGPT.
+	fb := TargetsForApps([]string{"antigravity", "cursor"})
+	if len(fb) != 2 || fb[0].Service != "Claude" || fb[1].Service != "ChatGPT" {
+		t.Fatalf("expected Claude+ChatGPT fallback, got %+v", fb)
+	}
+
+	// Claude + Kimi (deduplicated).
 	withKimi := TargetsForApps([]string{"claude", "kimi", "kimi"})
-	if len(withKimi) != 4 || withKimi[3].Service != "Kimi" || withKimi[3].URL != "https://www.kimi.com/cdn-cgi/trace" {
-		t.Fatalf("expected Kimi target added once, got %+v", withKimi)
+	if len(withKimi) != 2 || withKimi[0].Service != "Claude" || withKimi[1].Service != "Kimi" || withKimi[1].URL != "https://www.kimi.com/cdn-cgi/trace" {
+		t.Fatalf("expected Claude+Kimi targets, got %+v", withKimi)
 	}
 
+	// Claude + Kimi + custom Grok.
 	withBoth := TargetsForConfig([]string{"claude", "kimi"}, []config.CustomApp{{Name: "Grok", Match: []string{"/Grok.app/"}}})
-	if len(withBoth) != 5 || withBoth[3].Service != "Kimi" || withBoth[4].Service != "Grok" {
-		t.Fatalf("expected Kimi and Grok targets, got %+v", withBoth)
+	if len(withBoth) != 3 || withBoth[0].Service != "Claude" || withBoth[1].Service != "Kimi" || withBoth[2].Service != "Grok" {
+		t.Fatalf("expected Claude, Kimi and Grok targets, got %+v", withBoth)
 	}
 }

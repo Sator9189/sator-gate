@@ -287,7 +287,13 @@ func TestOffline(t *testing.T) {
 	h := newHarness(t, "64.137.54.87")
 	h.step(0)
 	h.probe("64.137.54.87", "NL")
+	h.want(OK)
 	h.step(time.Second)
+	// First transient offline on an unchanged tunnel schedules a fast 2s retry without flapping.
+	h.offline()
+	h.want(OK)
+	h.step(2 * time.Second)
+	// Second consecutive offline freezes immediately.
 	h.offline()
 	h.want(Suspect)
 	if s := h.g.Snapshot(h.now); s.Reason != Offline || !s.Offline {
@@ -296,6 +302,34 @@ func TestOffline(t *testing.T) {
 	h.step(time.Second)
 	h.probe("64.137.54.87", "NL")
 	h.want(OK)
+}
+
+func TestTransientUnconfirmedAntiFlap(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+
+	// Single low-vote poll on unchanged tunnel with same IP does not flap.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 1})
+	h.want(OK)
+
+	// Consecutive unconfirmed poll freezes immediately.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 1})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed {
+		t.Fatalf("expected Unconfirmed after consecutive miss, got %v", s.Reason)
+	}
+
+	// Recover back to OK, then verify a foreign IP freezes immediately (never delayed by anti-flap).
+	h.step(time.Second)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+	h.step(time.Second)
+	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 1})
+	h.want(Suspect)
 }
 
 func TestOfflineIgnoredWhenDisabled(t *testing.T) {

@@ -186,17 +186,25 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 			}
 		} else {
 			res.IP, res.Votes, res.Others, res.Err = v4.IP, v4.Votes, v4.Others, err4
-			// China/DPI resilience: if generic IP services timed out or fell short of min_agree,
-			// trust unanimous AI route traces (claude.ai / chatgpt.com / perplexity.ai).
-			if c.RouteCheck && rIP != "" && len(rOthers) == 0 {
+			// Channel priority & China/DPI resilience: if generic IP services timed out or fell
+			// short of min_agree (with zero conflicting IPs), trust unanimous AI route traces
+			// from the user's enabled AI services (Cloudflare /cdn-cgi/trace).
+			if c.RouteCheck && len(routeChecks) > 0 && rIP != "" && len(rOthers) == 0 {
+				allAI := rVotes == len(routeChecks)
 				if res.Err != nil {
 					res.Err = nil
 					res.IP = rIP
 					res.Country = rCC
 					res.Votes = rVotes
+					if allAI && res.Votes < c.Need() {
+						res.Votes = c.Need()
+					}
 					res.Others = nil
-				} else if res.Votes < c.Need() && rIP == res.IP {
+				} else if res.Votes < c.Need() && len(res.Others) == 0 && rIP == res.IP {
 					res.Votes += rVotes
+					if allAI && res.Votes < c.Need() {
+						res.Votes = c.Need()
+					}
 					if res.Country == "" {
 						res.Country = rCC
 					}

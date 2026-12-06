@@ -35,25 +35,47 @@ var DefaultRouteTargets = []RouteTarget{
 	{Service: "Perplexity", URL: "https://www.perplexity.ai/cdn-cgi/trace"},
 }
 
-// TargetsForApps returns DefaultRouteTargets plus extra Cloudflare trace endpoints
-// (Kimi, Grok) when the corresponding app IDs or names are enabled.
+// TargetsForApps returns Cloudflare trace endpoints strictly for the enabled AI apps
+// (avoiding unnecessary probes to unused services). If no enabled app has a dedicated
+// trace endpoint, it falls back to Claude + ChatGPT; if ids is empty, DefaultRouteTargets.
 func TargetsForApps(ids []string) []RouteTarget {
-	out := append([]RouteTarget(nil), DefaultRouteTargets...)
-	var wantKimi, wantGrok bool
+	if len(ids) == 0 {
+		return append([]RouteTarget(nil), DefaultRouteTargets...)
+	}
+	var wantClaude, wantChatGPT, wantPerplexity, wantKimi, wantGrok bool
 	for _, raw := range ids {
 		id := strings.ToLower(strings.TrimSpace(raw))
 		switch {
-		case id == "kimi" || id == "kimi code" || strings.Contains(id, "/.kimi-code/"):
+		case id == "claude" || strings.Contains(id, "/claude.app/"):
+			wantClaude = true
+		case id == "chatgpt" || id == "codex" || strings.Contains(id, "/chatgpt.app/") || strings.Contains(id, "/codex.app/"):
+			wantChatGPT = true
+		case id == "perplexity" || strings.Contains(id, "/perplexity.app/"):
+			wantPerplexity = true
+		case id == "kimi" || id == "kimi code" || strings.Contains(id, "/.kimi-code/") || strings.Contains(id, "/kimi code.app/") || strings.Contains(id, "/kimi.app/"):
 			wantKimi = true
 		case id == "grok" || strings.Contains(id, "/grok.app/"):
 			wantGrok = true
 		}
+	}
+	var out []RouteTarget
+	if wantClaude {
+		out = append(out, DefaultRouteTargets[0])
+	}
+	if wantChatGPT {
+		out = append(out, DefaultRouteTargets[1])
+	}
+	if wantPerplexity {
+		out = append(out, DefaultRouteTargets[2])
 	}
 	if wantKimi {
 		out = append(out, RouteTarget{Service: "Kimi", URL: "https://www.kimi.com/cdn-cgi/trace"})
 	}
 	if wantGrok {
 		out = append(out, RouteTarget{Service: "Grok", URL: "https://grok.com/cdn-cgi/trace"})
+	}
+	if len(out) == 0 {
+		return []RouteTarget{DefaultRouteTargets[0], DefaultRouteTargets[1]}
 	}
 	return out
 }
