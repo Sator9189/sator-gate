@@ -18,7 +18,7 @@ const (
 	tick          = 500 * time.Millisecond
 	cfgPoll       = 2 * time.Second
 	heartbeatTick = 15 * time.Second
-	httpTimeout   = 5 * time.Second
+	httpTimeout   = 10 * time.Second
 	intelTimeout  = 1500 * time.Millisecond
 )
 
