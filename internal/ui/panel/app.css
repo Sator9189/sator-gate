@@ -519,7 +519,10 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
   .scene .readout .pills { justify-content: flex-start; }
   .scene .readout .isp { white-space: normal; }
   .kpp { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .behind, .journal-top, .allow-grid, .mode-grid { grid-template-columns: 1fr; }
+  .behind, .journal-top, .allow-grid, .mode-grid, .dns-presets { grid-template-columns: 1fr; }
+  .rm-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .rm-cc { grid-column: 1 / -1; }
+  .rm-st { justify-self: start; }
   .trust-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .allow-verdict { align-items: flex-start; }
   .rule { padding-left: 16px; }
@@ -586,6 +589,33 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
 .lk-table { width: 100%; border-collapse: collapse; font: 500 12.5px var(--mono); }
 .lk-table td { padding: 7px 8px; border-bottom: 1px dashed var(--line); }
 .lk-table tr:last-child td { border-bottom: 0; }
+
+/* ---------- route map (direct vs AI routes) ---------- */
+.rmap-card { margin-bottom: 14px; }
+.rmap-card.split-ok { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ok) 44%, transparent) inset, var(--lift); }
+.rmap-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.rmap-list { display: flex; flex-direction: column; gap: 6px; }
+.rm-row {
+  display: grid; grid-template-columns: minmax(170px, 1.35fr) minmax(132px, 1fr) minmax(110px, .9fr) auto;
+  align-items: center; gap: 8px 14px;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--cell-2); box-shadow: 0 0 0 1px var(--line) inset;
+}
+.rm-row.rm-direct { background: var(--soft); box-shadow: none; }
+.rm-row.rm-row-ok { box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 36%, transparent) inset; }
+.rm-svc b { font-weight: 600; font-size: 13.5px; }
+.rm-ip { font-size: 13px; word-break: break-all; }
+.rm-cc { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rm-st { justify-self: end; }
+.rmap-foot { margin-top: 10px; font-size: 12px; line-height: 1.45; color: var(--muted); }
+
+/* ---------- Smart DNS / DoH .mobileconfig generator ---------- */
+.dns-details { margin: 6px; }
+.dns-prof-body { padding: 4px 16px 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+.dns-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.dns-custom-wrap { margin-bottom: 12px; }
+.dns-prof-acts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.dns-saved { font-size: 12px; color: var(--ok-ink); word-break: break-all; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

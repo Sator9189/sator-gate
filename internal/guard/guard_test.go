@@ -1351,3 +1351,104 @@ func TestKimiGroupRouteFailed(t *testing.T) {
 		t.Fatalf("expected kimi frozen and claude running when only Kimi route failed: claude=%v kimi=%v", h.p.frozen[claude.PID], h.p.frozen[kimiProc.PID])
 	}
 }
+
+func TestSplitModeDirectIPChangedHint(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// 1. Initial OK state with home direct IP and US AI routes.
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	h.want(OK)
+	if s := h.g.Snapshot(h.now); s.DirectIPChanged || s.DirectIP != "95.165.10.1" {
+		t.Fatalf("unexpected initial split snapshot: changed=%v direct=%q", s.DirectIPChanged, s.DirectIP)
+	}
+
+	// 2. Home IP rotates and AI routes fall back to disallowed home IP -> DirectIPChanged=true.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "95.165.99.2", Country: "RU", Votes: 2,
+		DirectIP: "95.165.99.2", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "95.165.99.2", Country: "RU"},
+			{Service: "ChatGPT", IP: "95.165.99.2", Country: "RU"},
+		},
+	})
+	h.want(Suspect)
+	s := h.g.Snapshot(h.now)
+	if !s.DirectIPChanged || s.PrevDirectIP != "95.165.10.1" || s.DirectIP != "95.165.99.2" {
+		t.Fatalf("expected DirectIPChanged hint after home IP change: %+v", s)
+	}
+
+	// 3. User updates IP binding in Smart DNS -> AI routes recover to allowed IP -> hint clears.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.99.2", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	h.want(OK)
+	if s := h.g.Snapshot(h.now); s.DirectIPChanged || s.PrevDirectIP != "" {
+		t.Fatalf("expected DirectIPChanged cleared on recovery: changed=%v prev=%q", s.DirectIPChanged, s.PrevDirectIP)
+	}
+
+	// 4. Home IP rotates again and AI routes stop answering (ErrOffline) -> directIP & hint preserved after anti-flap retry.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{Err: errors.New("offline"), DirectIP: "95.165.100.3", DirectCountry: "RU"})
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{Err: errors.New("offline"), DirectIP: "95.165.100.3", DirectCountry: "RU"})
+	h.want(Suspect)
+	s = h.g.Snapshot(h.now)
+	if !s.DirectIPChanged || s.DirectIP != "95.165.100.3" || s.PrevDirectIP != "95.165.99.2" {
+		t.Fatalf("expected DirectIPChanged preserved on Smart DNS offline: changed=%v direct=%q prev=%q", s.DirectIPChanged, s.DirectIP, s.PrevDirectIP)
+	}
+}
+
+func TestAntigravityCountryOnlyRouteAndBypass(t *testing.T) {
+	// IP-only allowlist (no countries listed): Antigravity country-only route matching egress country must be OK,
+	// and a home country bypass must trigger RouteBypass.
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "64.49.12.139", Country: "US"},
+			{Service: "Antigravity", Country: "US", CountryOnly: true},
+		},
+	})
+	h.want(OK)
+
+	// Antigravity leaks through RU while Claude/Cursor stay US -> RouteBypass!
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "64.49.12.139", Country: "US"},
+			{Service: "Antigravity", Country: "RU", CountryOnly: true},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != RouteBypass {
+		t.Fatalf("expected RouteBypass when Antigravity exits via RU, got %v", s.Reason)
+	}
+}

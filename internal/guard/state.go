@@ -71,6 +71,8 @@ type Snapshot struct {
 	Reason                  Reason
 	IP, Country             string
 	DirectIP, DirectCountry string
+	DirectIPChanged         bool
+	PrevDirectIP            string
 	IP6, Country6           string
 	IP6Failed               bool     // IPv6 check was enabled, but all IPv6 probes failed/timed out
 	Others                  []string // addresses other IP services reported
@@ -158,6 +160,10 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		}
 		s.Groups = append(s.Groups, gs)
 	}
+	if g.cfg.SplitMode && g.directIPChanged && !s.AllowedNow && !s.Paused() {
+		s.DirectIPChanged = true
+		s.PrevDirectIP = g.prevDirectIP
+	}
 	return s
 }
 
@@ -175,10 +181,10 @@ func (s Snapshot) key() string {
 	for _, gr := range s.Groups {
 		fmt.Fprintf(&b, "%d%d%d%v;", gr.Status, gr.Reason, int(gr.GraceLeft.Seconds()), gr.Running)
 	}
-	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%s|%t|%s|%t|%d",
+	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%t|%s|%s|%t|%s|%t|%d",
 		s.Config.Allow, s.Config.Apps, len(s.Config.CustomApps), s.Config.AppRules, s.Config.TrustedNetworks, s.Routes,
 		s.Config.NeverClose, s.Config.RouteCheck, s.Config.SplitMode, s.Config.IPIntelCheck, s.Config.IPIntelMode,
 		s.Config.Sound, s.Config.TelegramActions, s.Config.MenuBar,
-		s.DirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
+		s.DirectIP, s.DirectIPChanged, s.PrevDirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
 	return b.String()
 }

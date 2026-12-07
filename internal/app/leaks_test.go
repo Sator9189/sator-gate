@@ -1,0 +1,91 @@
+package app
+
+import (
+	"context"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/netwatch"
+)
+
+func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
+	cfg := config.Default()
+	cfg.SplitMode = true
+	cfg.RouteCheck = false
+	cfg.DNSCheck = "off" // Even if background DNS check is off, deep check diagnoses Smart DNS in SplitMode.
+	cfg.IPIntelCheck = true
+	cfg.Allow.IPs = []string{"64.49.12.139"}
+
+	var gotTargets []netwatch.RouteTarget
+	var intelQueriedIP string
+	report := checkLeaksWith(context.Background(), cfg, leakDeps{
+		systemProxy: func() *url.URL { return nil },
+		eachService: func(_ context.Context, services []string, _ time.Duration, v6, direct bool) []netwatch.Answer {
+			return []netwatch.Answer{
+				{Service: services[0], IP: "95.165.12.44"},
+			}
+		},
+		checkRoutes: func(_ context.Context, targets []netwatch.RouteTarget, _ time.Duration) []netwatch.RouteCheck {
+			gotTargets = targets
+			out := make([]netwatch.RouteCheck, len(targets))
+			for i, tgt := range targets {
+				if tgt.Service == "Kimi" {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, Error: true}
+					continue
+				}
+				if tgt.CountryOnly {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, Country: "US", CountryOnly: true}
+					continue
+				}
+				out[i] = netwatch.RouteCheck{Service: tgt.Service, IP: "64.49.12.139", Country: "US"}
+			}
+			return out
+		},
+		dnsResolver: func(context.Context) string { return "77.88.8.8" },
+		country: func(_ context.Context, ip string, _ time.Duration) string {
+			switch ip {
+			case "95.165.12.44", "77.88.8.8":
+				return "RU"
+			default:
+				return "US"
+			}
+		},
+		lookupIntel: func(_ context.Context, ip string, _ time.Duration) netwatch.IPIntel {
+			intelQueriedIP = ip
+			return netwatch.IPIntel{IP: ip, Country: "US", ISP: "Comcast", TrustScore: 98, TrustLevel: "high"}
+		},
+	})
+
+	if !report.SplitMode || !report.V6Off {
+		t.Fatalf("expected SplitMode=true and V6Off=true, got %+v", report)
+	}
+	if len(gotTargets) != len(netwatch.DiagnosticRouteTargets) {
+		t.Fatalf("expected full diagnostic catalog (%d), got %d", len(netwatch.DiagnosticRouteTargets), len(gotTargets))
+	}
+	if len(report.V4) != 1 || report.V4[0].IP != "95.165.12.44" || report.V4[0].Country != "RU" || report.V4[0].Allowed {
+		t.Fatalf("unexpected direct v4 result: %+v", report.V4)
+	}
+	if len(report.Routes) != 7 {
+		t.Fatalf("expected 7 AI routes, got %d", len(report.Routes))
+	}
+	if report.Routes[0].Service != "AI: Claude" || !report.Routes[0].Allowed || report.Routes[0].IP != "64.49.12.139" {
+		t.Fatalf("unexpected Claude route: %+v", report.Routes[0])
+	}
+	if report.Routes[2].Service != "AI: Cursor" || !report.Routes[2].Allowed || report.Routes[2].IP != "64.49.12.139" {
+		t.Fatalf("unexpected Cursor route: %+v", report.Routes[2])
+	}
+	if report.Routes[3].Service != "AI: Antigravity" || report.Routes[3].Error || !report.Routes[3].CountryOnly || !report.Routes[3].Allowed || report.Routes[3].Country != "US" {
+		t.Fatalf("unexpected Antigravity route: %+v", report.Routes[3])
+	}
+	if !report.Routes[5].Error || report.Routes[5].Allowed {
+		t.Fatalf("expected Kimi error route, got %+v", report.Routes[5])
+	}
+	if report.DNS == nil || report.DNS.IP != "77.88.8.8" || report.DNS.Country != "RU" {
+		t.Fatalf("expected DNS resolver populated in SplitMode leak check, got %+v", report.DNS)
+	}
+	if intelQueriedIP != "64.49.12.139" || report.Intel == nil || report.Intel.TrustScore != 98 {
+		t.Fatalf("expected intel looked up for AI route IP, got ip=%q intel=%+v", intelQueriedIP, report.Intel)
+	}
+}

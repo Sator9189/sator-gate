@@ -189,8 +189,14 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 			// Channel priority & China/DPI resilience: if generic IP services timed out or fell
 			// short of min_agree (with zero conflicting IPs), trust unanimous AI route traces
 			// from the user's enabled AI services (Cloudflare /cdn-cgi/trace).
-			if c.RouteCheck && len(routeChecks) > 0 && rIP != "" && len(rOthers) == 0 {
-				allAI := rVotes == len(routeChecks)
+			ipRouteCount := 0
+			for _, rc := range routeChecks {
+				if !rc.CountryOnly {
+					ipRouteCount++
+				}
+			}
+			if c.RouteCheck && ipRouteCount > 0 && rIP != "" && len(rOthers) == 0 {
+				allAI := rVotes == ipRouteCount
 				if res.Err != nil {
 					res.Err = nil
 					res.IP = rIP
@@ -228,15 +234,15 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 		if len(routeChecks) > 0 {
 			res.Routes = make([]guard.RouteResult, 0, len(routeChecks))
 			for _, rc := range routeChecks {
-				if rc.Error || rc.IP == "" {
-					res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, Error: true})
+				if rc.Error || (rc.IP == "" && rc.Country == "") {
+					res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, CountryOnly: rc.CountryOnly, Error: true})
 					continue
 				}
 				cc := rc.Country
-				if cc == "" {
+				if cc == "" && rc.IP != "" {
 					cc = r.geo.Country(pctx, rc.IP, httpTimeout)
 				}
-				res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, IP: rc.IP, Country: cc})
+				res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, IP: rc.IP, Country: cc, CountryOnly: rc.CountryOnly})
 			}
 		}
 

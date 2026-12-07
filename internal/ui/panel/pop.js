@@ -53,7 +53,8 @@ const L = {
     exit_t: "Выход", kpp: "КПП", behind: "За воротами",
     allowed: "разрешено", not_allowed: "не разрешено", offline: "Нет интернета", checking: "Проверяю…",
     v6_none: "IPv6 закрыт", v6_unverified: "IPv6 не проверен", v6: "IPv6", dns_ok: "DNS в той же стране", dns_leak: "DNS мимо VPN", others: "Другой IP у части сервисов",
-    route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", split_tag: "Раздельный туннель", direct_l: "Прямой",
+    route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", split_tag: "Раздельный / Smart DNS", direct_l: "Прямой",
+    smartdns_ip_changed: "Домашний IP сменился: обновите привязку в Smart DNS",
     ip_clean: "Провайдер (ISP)", ip_unknown: "Провайдер: нет данных", ip_dc: "Датацентр", ip_risk: "Риск бана", tz_warn: "Часовой пояс", tz_ok: "Часовой пояс ок",
     trust_pill: "Доверие {n}/100", trust_title: "Открыть полный анализ доверия IP для ИИ",
     tz_badge_mac: "Пояс Mac {d}ч от IP", tz_badge_sys: "Пояс {d}ч от IP",
@@ -91,7 +92,8 @@ const L = {
     exit_t: "Exit", kpp: "Checkpoints", behind: "Behind the gate",
     allowed: "allowed", not_allowed: "not allowed", offline: "No internet", checking: "Checking…",
     v6_none: "IPv6 is off", v6_unverified: "IPv6 unverified", v6: "IPv6", dns_ok: "DNS in the same country", dns_leak: "DNS bypasses the VPN", others: "Some services see another IP",
-    route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", split_tag: "Split tunnel", direct_l: "Direct",
+    route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", split_tag: "Split / Smart DNS", direct_l: "Direct",
+    smartdns_ip_changed: "Home IP changed: update Smart DNS IP binding",
     ip_clean: "ISP", ip_unknown: "ISP: no data", ip_dc: "Datacenter", ip_risk: "High risk", tz_warn: "Timezone", tz_ok: "Timezone aligned",
     trust_pill: "Trust {n}/100", trust_title: "Open full AI IP trust breakdown",
     tz_badge_mac: "TZ {d}h vs IP", tz_badge_sys: "TZ {d}h vs IP",
@@ -378,6 +380,7 @@ function hero() {
   if (S.splitMode) {
     const dir = S.directCountry ? `${esc(S.directCountry.code)}` : S.directIp ? esc(maskIP(S.directIp)) : "";
     tags.push(`<span class="tag good">${t("split_tag")}${dir ? ` · ${t("direct_l")}: ${dir}` : ""}</span>`);
+    if (S.directIpChanged) tags.push(`<span class="tag warn">${t("smartdns_ip_changed")}</span>`);
   }
   if (!S.splitMode && S.settings.check_ipv6 && !S.offline && S.ip) {
     if (!S.ip6) tags.push(S.ip6Failed ? `<span class="tag">${t("v6_unverified")}</span>` : `<span class="tag good">${t("v6_none")}</span>`);
@@ -385,7 +388,7 @@ function hero() {
   }
   if ((S.settings.route_check || S.splitMode) && !S.offline && (S.routes || []).length) {
     const rts = S.routes || [];
-    const okRts = rts.filter((r) => !r.error && r.ip);
+    const okRts = rts.filter((r) => !r.error && (r.ip || r.country));
     if (S.reason === "route") tags.push(`<span class="tag warn">${t("route_bad")}</span>`);
     else if (okRts.length === rts.length) tags.push(`<span class="tag good">${t("route_ok")}</span>`);
     else if (okRts.length > 0) tags.push(`<span class="tag warn">${t("route_partial")} (${okRts.length}/${rts.length})</span>`);

@@ -71,10 +71,11 @@ const (
 const Forever = time.Duration(1<<63 - 1)
 
 type RouteResult struct {
-	Service string `json:"service"`
-	IP      string `json:"ip"`
-	Country string `json:"country,omitempty"`
-	Error   bool   `json:"error,omitempty"`
+	Service     string `json:"service"`
+	IP          string `json:"ip"`
+	Country     string `json:"country,omitempty"`
+	CountryOnly bool   `json:"countryOnly,omitempty"`
+	Error       bool   `json:"error,omitempty"`
 }
 
 // IntelInfo summarizes anti-ban IP reputation and timezone alignment for the active egress IP.
@@ -168,6 +169,9 @@ type Guard struct {
 
 	ip, country             string
 	directIP, directCountry string
+	lastDirectIP            string
+	prevDirectIP            string
+	directIPChanged         bool
 	ip6, cc6                string
 	ip6Others               []string
 	ip6Failed               bool
@@ -337,8 +341,19 @@ func (g *Guard) dnsLeak(a config.Allow) bool {
 
 func (g *Guard) routeBypass(a config.Allow) (RouteResult, bool) {
 	for _, rt := range g.routes {
-		if rt.Error || rt.IP == "" {
+		if rt.Error || (rt.IP == "" && rt.Country == "") {
 			continue
+		}
+		if rt.IP == "" {
+			// Country-only probe (e.g. Google / Antigravity via X-Country header):
+			// allowed when its country is on the allow-list or matches the confirmed allowed egress country.
+			if a.Matches("", rt.Country) {
+				continue
+			}
+			if g.country != "" && rt.Country == g.country && a.Matches(g.ip, g.country) {
+				continue
+			}
+			return rt, true
 		}
 		if !a.Matches(rt.IP, rt.Country) {
 			return rt, true
@@ -483,6 +498,14 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		}
 	}
 
+	if g.cfg.SplitMode && r.DirectIP != "" {
+		if g.lastDirectIP != "" && r.DirectIP != g.lastDirectIP {
+			g.prevDirectIP = g.lastDirectIP
+			g.directIPChanged = true
+		}
+		g.lastDirectIP = r.DirectIP
+	}
+
 	if r.Err != nil {
 		// Anti-flap on unchanged tunnel: when all groups are already OK and the
 		// network fingerprint has not changed, tolerate one transient timeout and
@@ -497,6 +520,9 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 			g.emit(now, Event{Kind: EvOffline})
 		}
 		g.clearMeasurements()
+		if g.cfg.SplitMode && r.DirectIP != "" {
+			g.directIP, g.directCountry = r.DirectIP, r.DirectCountry
+		}
 		g.offline = true
 		g.nextCheck = now.Add(FastCheck)
 		if g.paused(now) {
@@ -520,7 +546,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	if g.allOK() && !g.paused(now) && len(r.Others) == 0 && (r.IP == "" || r.IP == g.ip) && g.transientMisses == 0 {
 		need := g.cfg.Need()
 		if g.cfg.SplitMode {
-			n := len(r.Routes)
+			n := countIPRoutes(r.Routes)
 			if n > 0 {
 				need = min(max(1, g.cfg.MinAgree), n)
 			} else {
@@ -575,6 +601,10 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	}
 	g.maybeWarnIntel(now)
 	g.reevaluateAll(now)
+	if g.cfg.SplitMode && g.allOK() && !g.paused(now) {
+		g.directIPChanged = false
+		g.prevDirectIP = ""
+	}
 }
 
 func (g *Guard) allOK() bool {
@@ -589,8 +619,18 @@ func (g *Guard) allOK() bool {
 	return true
 }
 
+func countIPRoutes(routes []RouteResult) int {
+	n := 0
+	for _, rt := range routes {
+		if !rt.CountryOnly {
+			n++
+		}
+	}
+	return n
+}
+
 func (g *Guard) splitNeed() int {
-	n := len(g.routes)
+	n := countIPRoutes(g.routes)
 	if n == 0 {
 		return max(1, g.cfg.MinAgree)
 	}
@@ -612,7 +652,7 @@ func (g *Guard) allRoutesFailed() bool {
 		return false
 	}
 	for _, rt := range g.routes {
-		if !rt.Error && rt.IP != "" {
+		if !rt.Error && (rt.IP != "" || rt.Country != "") {
 			return false
 		}
 	}
@@ -625,7 +665,7 @@ func (g *Guard) groupRouteFailed(gr *group) bool {
 	}
 	failed := map[string]bool{}
 	for _, rt := range g.routes {
-		if rt.Error || rt.IP == "" {
+		if rt.Error || (rt.IP == "" && rt.Country == "") {
 			failed[strings.ToLower(rt.Service)] = true
 		}
 	}
@@ -640,6 +680,14 @@ func (g *Guard) groupRouteFailed(gr *group) bool {
 			}
 		case "chatgpt", "codex":
 			if failed["chatgpt"] {
+				return true
+			}
+		case "cursor":
+			if failed["cursor"] {
+				return true
+			}
+		case "antigravity", "gemini":
+			if failed["antigravity"] {
 				return true
 			}
 		case "perplexity":
@@ -1110,6 +1158,11 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 	}
 	if c.IPIntelMode != "warn" {
 		g.intelWarned = ""
+	}
+	if !c.SplitMode {
+		g.lastDirectIP = ""
+		g.prevDirectIP = ""
+		g.directIPChanged = false
 	}
 	if netChanged {
 		// Drop cached measurements from the previous routing mode/service set so
