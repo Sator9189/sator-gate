@@ -482,4 +482,18 @@ func TestServerExportMobileConfigAndDirectIPChangedState(t *testing.T) {
 	if st["directIpChanged"] != true || st["prevDirectIp"] != "95.165.10.1" || st["directIp"] != "95.165.99.2" {
 		t.Fatalf("expected directIpChanged in /api/state, got changed=%v prev=%v cur=%v", st["directIpChanged"], st["prevDirectIp"], st["directIp"])
 	}
+	if groups, ok := st["vpsGroups"].([]any); !ok || len(groups) != 8 {
+		t.Fatalf("expected 8 vpsGroups in /api/state, got %#v", st["vpsGroups"])
+	}
+
+	// 4. export_vps_kit saves ZIP and reveals it; missing client IP is rejected with 400.
+	revealed = ""
+	rVPSBad, _ := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"","groups":["claude"]}`)
+	if rVPSBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when client IP missing for VPS firewall, got %d", rVPSBad.StatusCode)
+	}
+	rVPS, mVPS := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"95.165.12.44","groups":["claude","cursor","google_ai"]}`)
+	if rVPS.StatusCode != 200 || mVPS["ok"] != true || revealed == "" || mVPS["path"] != revealed {
+		t.Fatalf("export_vps_kit failed: status=%d resp=%+v revealed=%q", rVPS.StatusCode, mVPS, revealed)
+	}
 }

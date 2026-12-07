@@ -148,6 +148,19 @@ const L = {
     dns_prof_btn: "Сохранить профиль .mobileconfig",
     dns_prof_saved: "Профиль сохранён и показан в Finder:",
     dns_prof_saving: "Сохраняю…",
+    vps_kit_t: "Конструктор своего Smart DNS на VPS",
+    vps_kit_sum: "Docker · sniproxy · dnsmasq",
+    vps_kit_d: "Локально собирает архив sator-smart-dns-vps.zip (docker-compose.yml, sniproxy.conf, dnsmasq.conf, скрипт файрвола UFW и инструкцию). SATOR Gate не подключается к вашему VPS по SSH.",
+    vps_ip_l: "IP вашего VPS",
+    vps_ip_ph: "203.0.113.10",
+    vps_client_l: "Ваш домашний IP (для файрвола)",
+    vps_client_ph: "95.165.12.44 или /24",
+    vps_groups_l: "Группы доменов",
+    vps_dom_cnt: "выбрано доменов: {n}",
+    vps_kit_btn: "Сохранить комплект для VPS (.zip)",
+    vps_kit_saving: "Собираю архив…",
+    vps_kit_saved: "Комплект ({n} дом.) сохранён и показан в Finder:",
+    vps_sec_note: "Доступ к портам 53, 80 и 443 закрывается скриптом setup-firewall.sh строго на указанный домашний IP. Открытый прокси и открытый DNS-резолвер запрещены.",
     lost_ip_t: "Если разрешённый адрес пропал",
     lost_hold_t: "Держать на паузе до возврата VPN", lost_hold_d: "Программы ждут на паузе и сами продолжают работу",
     lost_close_t: "Подождать и закрыть программы", lost_close_d: "Если адрес не вернулся за таймер, программы закроются",
@@ -305,6 +318,19 @@ const L = {
     dns_prof_btn: "Save .mobileconfig profile",
     dns_prof_saved: "Profile saved and revealed in Finder:",
     dns_prof_saving: "Saving…",
+    vps_kit_t: "Personal Smart DNS builder for VPS",
+    vps_kit_sum: "Docker · sniproxy · dnsmasq",
+    vps_kit_d: "Locally builds sator-smart-dns-vps.zip (docker-compose.yml, sniproxy.conf, dnsmasq.conf, UFW firewall script and guide). SATOR Gate never connects to your VPS over SSH.",
+    vps_ip_l: "Your VPS IP",
+    vps_ip_ph: "203.0.113.10",
+    vps_client_l: "Your home IP (for firewall)",
+    vps_client_ph: "95.165.12.44 or /24",
+    vps_groups_l: "Domain groups",
+    vps_dom_cnt: "{n} domains selected",
+    vps_kit_btn: "Save VPS kit (.zip)",
+    vps_kit_saving: "Building archive…",
+    vps_kit_saved: "Kit ({n} domains) saved and revealed in Finder:",
+    vps_sec_note: "setup-firewall.sh locks ports 53, 80 and 443 strictly to your home IP. Open DNS resolvers and open proxies are not allowed.",
     lost_ip_t: "If the allowed address is lost",
     lost_hold_t: "Keep paused until VPN returns", lost_hold_d: "Apps wait paused and resume automatically",
     lost_close_t: "Wait and close apps", lost_close_d: "If the address does not return in time, apps will close",
@@ -366,6 +392,12 @@ let dnsProfOpen = false;
 let dnsPreset = "cloudflare";
 let dnsCustomUrl = "";
 let dnsSavedPath = "";
+let vpsKitOpen = false;
+let vpsIp = "";
+let vpsClientIp = "";
+let vpsClientIpTouched = false;
+let vpsSelected = null;
+let vpsSavedMsg = "";
 let pauseMenuOpen = false;
 let lastJSON = "";
 
@@ -1123,6 +1155,7 @@ function settings() {
         </div>
       </div>
     </details>
+    ${vpsKitBlock()}
   </div>
   <h2>${t("g_iface")}</h2><div class="card">
     ${selSet("menubar", t("o_menubar"), "", s.menubar, [["ip", t("mb_ip")], ["country", t("mb_country")], ["icon", t("mb_icon")]])}
@@ -1156,6 +1189,58 @@ function settings() {
     <button class="btn" data-op="open_log">${t("open_log")}</button>
     <button class="btn" data-op="report">${t("report")}</button>
   </div>`;
+}
+
+function vpsKitBlock() {
+  const groups = S.vpsGroups || [];
+  if (!groups.length) return "";
+  if (vpsSelected === null) {
+    vpsSelected = new Set(groups.filter((g) => g.default).map((g) => g.id));
+  }
+  if (!vpsClientIpTouched) {
+    const suggested = S.directIp || (!S.offline && S.ip && !S.ip.includes(":") ? S.ip : "");
+    if (suggested) vpsClientIp = suggested;
+  }
+  const domSet = new Set();
+  for (const g of groups) {
+    if (vpsSelected.has(g.id)) {
+      for (const d of g.domains || []) domSet.add(d);
+    }
+  }
+  const chips = groups.map((g) => {
+    const on = vpsSelected.has(g.id);
+    return `<button type="button" class="vps-grp${on ? " on" : ""}" data-vpsgroup="${esc(g.id)}" aria-pressed="${on}">
+      <span class="mode-dot"></span>
+      <span class="vps-grp-nm">${esc(g.name)}</span>
+      <span class="vps-grp-cnt mono">${(g.domains || []).length}</span>
+    </button>`;
+  }).join("");
+  return `<details class="set-details dns-details vps-details" id="vpsKit"${vpsKitOpen ? " open" : ""}>
+    <summary><b>${t("vps_kit_t")}</b><span class="adv-sum mono">${esc(t("vps_kit_sum"))}</span></summary>
+    <div class="dns-prof-body">
+      <p class="hint" style="margin:0 0 12px">${t("vps_kit_d")}</p>
+      <div class="vps-inputs">
+        <label class="vps-field">
+          <span class="k">${t("vps_ip_l")}</span>
+          <input id="vpsIpInput" value="${esc(vpsIp)}" placeholder="${esc(t("vps_ip_ph"))}" autocomplete="off">
+        </label>
+        <label class="vps-field">
+          <span class="k">${t("vps_client_l")}</span>
+          <input id="vpsClientIpInput" value="${esc(vpsClientIp)}" placeholder="${esc(t("vps_client_ph"))}" autocomplete="off">
+        </label>
+      </div>
+      <div class="vps-grp-head">
+        <span class="k">${t("vps_groups_l")}</span>
+        <span class="adv-sum mono">${esc(t("vps_dom_cnt").replace("{n}", domSet.size))}</span>
+      </div>
+      <div class="vps-groups">${chips}</div>
+      <div class="dns-prof-acts">
+        <button type="button" class="btn primary" id="vpsKitSave">${t("vps_kit_btn")}</button>
+        ${vpsSavedMsg ? `<span class="dns-saved mono">${esc(vpsSavedMsg)}</span>` : ""}
+      </div>
+      <div class="vps-sec-note">${t("vps_sec_note")}</div>
+    </div>
+  </details>`;
 }
 
 function about() {
@@ -1540,7 +1625,7 @@ async function loadProcs() {
 }
 
 document.addEventListener("click", async (e) => {
-  const el = e.target.closest("[data-do],[data-op],[data-url],[data-go],[data-mode],[data-dnspreset],[data-neverclose],[data-pausemin],[data-rule],[data-initrule],[data-procname],[data-addcbtn],[data-addipbtn],[data-rename],#cAdd,#trustBtn,#tgSave,#tgDetect,#dnsProfSave");
+  const el = e.target.closest("[data-do],[data-op],[data-url],[data-go],[data-mode],[data-dnspreset],[data-vpsgroup],[data-neverclose],[data-pausemin],[data-rule],[data-initrule],[data-procname],[data-addcbtn],[data-addipbtn],[data-rename],#cAdd,#trustBtn,#tgSave,#tgDetect,#dnsProfSave,#vpsKitSave");
   if (!el) {
     if (pauseMenuOpen && !e.target.closest(".pause-wrap")) { pauseMenuOpen = false; render(); }
     return;
@@ -1556,6 +1641,46 @@ document.addEventListener("click", async (e) => {
   if (el.dataset.do === "toggle_mask") { toggleIPMask(); render(); return; }
   if (el.dataset.do === "dns_block") {
     if (await api("settings", { settings: { dns_check: "block" } })) toast(t("saved"));
+    return;
+  }
+  if (el.dataset.vpsgroup) {
+    if (vpsSelected === null) vpsSelected = new Set();
+    const id = el.dataset.vpsgroup;
+    if (vpsSelected.has(id)) vpsSelected.delete(id);
+    else vpsSelected.add(id);
+    vpsSavedMsg = "";
+    render();
+    return;
+  }
+  if (el.id === "vpsKitSave") {
+    const ipEl = document.getElementById("vpsIpInput");
+    const clEl = document.getElementById("vpsClientIpInput");
+    if (ipEl) vpsIp = ipEl.value.trim();
+    if (clEl) { vpsClientIp = clEl.value.trim(); vpsClientIpTouched = true; }
+    const groups = vpsSelected ? [...vpsSelected] : [];
+    el.disabled = true;
+    const prevTxt = el.textContent;
+    el.textContent = t("vps_kit_saving");
+    try {
+      const r = await authFetch("/api/do", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "export_vps_kit", value: vpsIp, app: vpsClientIp, groups }),
+      }, 15000);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.path) {
+        toast(j.error || r.statusText);
+      } else {
+        vpsSavedMsg = `${t("vps_kit_saved").replace("{n}", j.domains || 0)} ${j.path}`;
+        toast(vpsSavedMsg);
+        render();
+      }
+    } catch (_) {
+      toast(t("lost_conn"));
+    } finally {
+      el.disabled = false;
+      el.textContent = prevTxt;
+    }
     return;
   }
   if (el.dataset.dnspreset) {
@@ -1713,10 +1838,13 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("toggle", (e) => {
   if (e.target.id === "advPoll") advOpen = e.target.open;
   if (e.target.id === "smartDnsProf") dnsProfOpen = e.target.open;
+  if (e.target.id === "vpsKit") vpsKitOpen = e.target.open;
 }, true);
 
 document.addEventListener("input", (e) => {
   if (e.target.id === "dnsProfUrl") dnsCustomUrl = e.target.value;
+  if (e.target.id === "vpsIpInput") vpsIp = e.target.value;
+  if (e.target.id === "vpsClientIpInput") { vpsClientIp = e.target.value; vpsClientIpTouched = true; }
 });
 
 document.addEventListener("change", async (e) => {

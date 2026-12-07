@@ -549,6 +549,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"usagePing":  cfg.UsagePing,
 		"leaks":      s.leaks(),
 		"telegram":   map[string]any{"linked": tgLinked, "waiting": s.waitingTG(), "lastErr": tgLastErr, "lastSent": tgSentStr},
+		"vpsGroups":  app.VPSDomainGroups(),
 		"paths":      map[string]string{"config": app.ConfigPath(), "log": app.LogPath()},
 	})
 }
@@ -636,6 +637,7 @@ type action struct {
 	Minutes   int             `json:"minutes"`
 	IPs       []string        `json:"ips"`
 	Countries []string        `json:"countries"`
+	Groups    []string        `json:"groups"`
 	Settings  json.RawMessage `json:"settings"`
 }
 
@@ -673,6 +675,26 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = reveal(path)
 		writeJSON(w, map[string]any{"ok": true, "path": path})
+		return
+	}
+	if a.Op == "export_vps_kit" {
+		path, count, err := app.SaveVPSKit(app.VPSKitOptions{
+			VPSIP:    a.Value,
+			ClientIP: a.App,
+			Groups:   a.Groups,
+			Lang:     Lang,
+		}, s.ExportDir)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		reveal := s.RevealFunc
+		if reveal == nil {
+			reveal = app.Reveal
+		}
+		_ = reveal(path)
+		writeJSON(w, map[string]any{"ok": true, "path": path, "domains": count})
 		return
 	}
 	if err := s.apply(a); err != nil {
