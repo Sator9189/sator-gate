@@ -400,11 +400,11 @@ fi
 
 while IFS= read -r p; do
   add_ssh_port "$p"
-done < <(awk '/"sshd"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_LISTEN")
+done < <(awk '/"sshd(-session)?"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_LISTEN")
 
 while IFS= read -r p; do
   add_ssh_port "$p"
-done < <(awk '$1 == "ESTAB" && /"sshd"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_ESTAB")
+done < <(awk '$1 == "ESTAB" && /"sshd(-session)?"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_ESTAB")
 
 if [[ -n "${SSH_CONNECTION:-}" ]]; then
   SESSION_PORT="$(awk '{ print $4 }' <<< "$SSH_CONNECTION")"
@@ -428,18 +428,97 @@ is_ssh_port() {
   return 1
 }
 
+# Detect current SSH client IP(s) from explicit SSH_CLIENT_IP, SSH_CONNECTION, or live ESTAB sockets on SSH ports.
+declare -a SSH_CLIENT_IPS=()
+add_ssh_client_ip() {
+  local raw="${1:-}"
+  raw="${raw#[}"
+  raw="${raw%%]}"
+  raw="${raw#[Ff][Ff][Ff][Ff]:}"
+  if [[ "$raw" =~ ^::[Ff][Ff][Ff][Ff]:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    raw="${BASH_REMATCH[1]}"
+  fi
+  raw="${raw%%%%\\%%*}"
+  if [[ -z "$raw" || "$raw" == "0.0.0.0" || "$raw" == "::" || "$raw" == "::1" || "$raw" =~ ^127\. ]]; then
+    return 0
+  fi
+  local existing
+  if (( ${#SSH_CLIENT_IPS[@]} > 0 )); then
+    for existing in "${SSH_CLIENT_IPS[@]}"; do
+      if [[ "$existing" == "$raw" ]]; then
+        return 0
+      fi
+    done
+  fi
+  SSH_CLIENT_IPS+=("$raw")
+}
+
+if [[ -n "${SSH_CLIENT_IP:-}" ]]; then
+  add_ssh_client_ip "$SSH_CLIENT_IP"
+fi
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+  add_ssh_client_ip "$(awk '{ print $1 }' <<< "$SSH_CONNECTION")"
+fi
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  state_col="$(awk '{ print $1 }' <<< "$line")"
+  [[ "$state_col" != "ESTAB" ]] && continue
+  local_ep="$(awk '{ print $4 }' <<< "$line")"
+  peer_ep="$(awk '{ print $5 }' <<< "$line")"
+  [[ -z "$local_ep" || -z "$peer_ep" ]] && continue
+  lport="${local_ep##*:}"
+  if [[ "$line" =~ \"sshd(-session)?\" ]] || is_ssh_port "$lport"; then
+    peer_host="${peer_ep%%:*}"
+    add_ssh_client_ip "$peer_host"
+  fi
+done <<< "$TCP_ESTAB"
+
 # 3. Pre-flight check on listening sockets (external 53, 80, 443 conflicts and other services that UFW would close).
+#    Distinguish running SATOR containers strictly by container PID so a host-installed dnsmasq/sniproxy is never mistaken for ours.
 SNIPROXY_RUNNING=0
+SNIPROXY_PID=""
 DNSMASQ_RUNNING=0
+DNSMASQ_PID=""
 if command -v docker >/dev/null 2>&1; then
   DOCKER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
   if grep -qx 'sator-sniproxy' <<< "$DOCKER_NAMES"; then
     SNIPROXY_RUNNING=1
+    SNIPROXY_PID="$(docker inspect -f '{{.State.Pid}}' sator-sniproxy 2>/dev/null | tr -d '[:space:]' || true)"
   fi
   if grep -qx 'sator-dnsmasq' <<< "$DOCKER_NAMES"; then
     DNSMASQ_RUNNING=1
+    DNSMASQ_PID="$(docker inspect -f '{{.State.Pid}}' sator-dnsmasq 2>/dev/null | tr -d '[:space:]' || true)"
   fi
 fi
+
+is_sator_container_listener() {
+  local sock_line="$1"
+  local running="$2"
+  local cpid="$3"
+  if (( running == 0 )); then
+    return 1
+  fi
+  if ! [[ "$cpid" =~ ^[1-9][0-9]*$ ]]; then
+    return 1
+  fi
+  local pids p ppid
+  pids="$(grep -oE 'pid=[0-9]+' <<< "$sock_line" | cut -d= -f2 || true)"
+  if [[ -z "$pids" ]]; then
+    return 1
+  fi
+  for p in $pids; do
+    if [[ "$p" == "$cpid" ]]; then
+      return 0
+    fi
+    if [[ -r "/proc/$p/status" ]]; then
+      ppid="$(awk '/^PPid:/ { print $2 }' "/proc/$p/status" 2>/dev/null || true)"
+      if [[ "$ppid" == "$cpid" ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
 
 CONFLICT_DNS=""
 CONFLICT_WEB=""
@@ -461,17 +540,13 @@ while IFS= read -r line; do
     continue
   fi
   if [[ "$port_part" == "53" ]]; then
-    if [[ "$line" != *"dnsmasq"* ]] && (( DNSMASQ_RUNNING == 0 )); then
-      CONFLICT_DNS+="  [tcp/53] ${line}"$'\n'
-    elif [[ "$line" == *"users:(("* && "$line" != *"dnsmasq"* ]]; then
+    if ! is_sator_container_listener "$line" "$DNSMASQ_RUNNING" "$DNSMASQ_PID"; then
       CONFLICT_DNS+="  [tcp/53] ${line}"$'\n'
     fi
     continue
   fi
   if [[ "$port_part" == "80" || "$port_part" == "443" ]]; then
-    if [[ "$line" != *"sniproxy"* ]] && (( SNIPROXY_RUNNING == 0 )); then
-      CONFLICT_WEB+="  [tcp/${port_part}] ${line}"$'\n'
-    elif [[ "$line" == *"users:(("* && "$line" != *"sniproxy"* ]]; then
+    if ! is_sator_container_listener "$line" "$SNIPROXY_RUNNING" "$SNIPROXY_PID"; then
       CONFLICT_WEB+="  [tcp/${port_part}] ${line}"$'\n'
     fi
     continue
@@ -495,9 +570,7 @@ while IFS= read -r line; do
     continue
   fi
   if [[ "$port_part" == "53" ]]; then
-    if [[ "$line" != *"dnsmasq"* ]] && (( DNSMASQ_RUNNING == 0 )); then
-      CONFLICT_DNS+="  [udp/53] ${line}"$'\n'
-    elif [[ "$line" == *"users:(("* && "$line" != *"dnsmasq"* ]]; then
+    if ! is_sator_container_listener "$line" "$DNSMASQ_RUNNING" "$DNSMASQ_PID"; then
       CONFLICT_DNS+="  [udp/53] ${line}"$'\n'
     fi
     continue
@@ -535,12 +608,15 @@ if ! command -v ufw >/dev/null 2>&1; then
 fi
 
 # Helpers to inspect both 'ufw status' (active firewall) and 'ufw show added' (works even when UFW is inactive).
-find_wide_ufw_rules() {
+# Any incoming ALLOW or LIMIT rule touching ports 53, 80, or 443 (single port, list, range, web/DNS profile, or all-ports)
+# whose source is anything other than exact owner_ip is flagged. Comments are stripped before token/profile matching.
+find_non_owner_kit_ufw_rules() {
   local status_txt="${1:-}"
   local added_txt="${2:-}"
   local ignore_tag="${3:-0}"
+  local owner_ip="${4:-}"
 
-  awk -v ignore_tag="$ignore_tag" '
+  awk -v ignore_tag="$ignore_tag" -v owner_ip="$owner_ip" '
     function port_hits_kit(spec,    clean, n, arr, i, lo, hi, bounds) {
       clean = spec
       sub(/\/(tcp|udp)$/, "", clean)
@@ -558,8 +634,9 @@ find_wide_ufw_rules() {
     }
     function target_hits_kit(t,    tl, nt, toks, i) {
       tl = tolower(t)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", tl)
       if (tl ~ /(^|[^a-z])(anywhere|any|0\.0\.0\.0\/0|::\/0)([^a-z0-9]|$)/) return 1
-      if (tl ~ /(nginx|apache|caddy|www|http|https|bind9|dns|domain)/) return 1
+      if (tl ~ /(^|[^a-z0-9])(nginx|apache|caddy|www|http|https|bind9|dns|domain)([^a-z0-9]|$)/) return 1
       nt = split(tl, toks, /[[:space:]]+/)
       for (i = 1; i <= nt; i++) {
         if (toks[i] == "(v6)" || toks[i] == "in" || toks[i] == "on") continue
@@ -567,22 +644,40 @@ find_wide_ufw_rules() {
       }
       return 0
     }
-    /ALLOW/ && !/ALLOW OUT/ {
-      if (ignore_tag == "1" && /sator-smart-dns/) next
-      pos = index($0, "ALLOW")
-      if (pos == 0) next
-      target = substr($0, 1, pos - 1)
-      rest = substr($0, pos + 5)
-      sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
-      if (rest ~ /(Anywhere|0\.0\.0\.0\/0|::\/0|(^|[[:space:]])any([[:space:]]|$))/) {
-        if (target_hits_kit(target)) {
-          print "  [status] " $0
-        }
+    /(ALLOW|LIMIT)/ && !/(ALLOW|LIMIT)[[:space:]]+OUT/ {
+      if (ignore_tag == "1" && /#[[:space:]]*sator-smart-dns/) next
+      raw = $0
+      line = $0
+      sub(/#.*$/, "", line)
+      act_pos = 0
+      act_len = 5
+      p_allow = index(line, "ALLOW")
+      p_limit = index(line, "LIMIT")
+      if (p_allow > 0 && (p_limit == 0 || p_allow < p_limit)) {
+        act_pos = p_allow
+      } else if (p_limit > 0) {
+        act_pos = p_limit
       }
+      if (act_pos == 0) next
+      target = substr(line, 1, act_pos - 1)
+      if (!target_hits_kit(target)) next
+      rest = substr(line, act_pos + act_len)
+      sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+      if (owner_ip != "" && rest == owner_ip && target !~ /\(v6\)/) next
+      print "  [status] " raw
     }
   ' <<< "$status_txt"
 
-  awk -v ignore_tag="$ignore_tag" '
+  awk -v ignore_tag="$ignore_tag" -v owner_ip="$owner_ip" '
+    function strip_added_comments(s,    out) {
+      out = s
+      sub(/#.*$/, "", out)
+      gsub(/[[:space:]]+comment[[:space:]]+\x27[^\x27]*\x27/, "", out)
+      gsub(/[[:space:]]+comment[[:space:]]+"[^"]*"/, "", out)
+      gsub(/[[:space:]]+comment[[:space:]]+[^[:space:]]+/, "", out)
+      return out
+    }
     function port_hits_kit(spec,    clean, n, arr, i, lo, hi, bounds) {
       clean = spec
       sub(/\/(tcp|udp)$/, "", clean)
@@ -600,148 +695,358 @@ find_wide_ufw_rules() {
     }
     /^[[:space:]]*ufw[[:space:]]+/ {
       if (ignore_tag == "1" && /sator-smart-dns/) next
-      line = tolower($0)
-      if (line !~ /ufw[[:space:]]+(route[[:space:]]+)?allow([[:space:]]|$)/) next
-      if (line ~ /ufw[[:space:]]+allow[[:space:]]+out([[:space:]]|$)/) next
-      wide_src = 0
-      if (line !~ /(^|[[:space:]])from[[:space:]]+/) {
-        wide_src = 1
-      } else if (line ~ /(^|[[:space:]])from[[:space:]]+(any|anywhere|0\.0\.0\.0\/0|::\/0)([[:space:]]|$)/) {
-        wide_src = 1
-      }
-      if (!wide_src) next
-      if (line ~ /(nginx|apache|caddy|www|http|https|bind9|dns|domain)/) {
-        print "  [added]  " $0
-        next
-      }
-      has_port_kw = (line ~ /(^|[[:space:]])port[[:space:]]+/)
-      all_ports_rule = ((line ~ /(^|[[:space:]])(from|to)[[:space:]]+/ || line ~ /allow[[:space:]]+in[[:space:]]+on[[:space:]]+/) && !has_port_kw && line !~ /(^|[[:space:]])app[[:space:]]+/)
+      raw = $0
+      line = tolower(strip_added_comments($0))
+      if (line !~ /ufw[[:space:]]+(route[[:space:]]+)?(allow|limit)([[:space:]]|$)/) next
+      if (line ~ /ufw[[:space:]]+(allow|limit)[[:space:]]+out([[:space:]]|$)/) next
       clean_line = line
-      gsub(/["'\'']/, "", clean_line)
+      gsub(/["\x27]/, "", clean_line)
       n = split(clean_line, toks, /[[:space:]]+/)
+      src_tok = "any"
+      has_port_kw = 0
+      has_app_kw = 0
+      has_from_or_to = 0
+      has_in_on = (clean_line ~ /(allow|limit)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
       matched = 0
       for (i = 1; i <= n; i++) {
-        if (toks[i] == "port" && i < n) {
+        if (toks[i] == "from" && i < n) {
+          src_tok = toks[i + 1]
+          has_from_or_to = 1
+        } else if (toks[i] == "to") {
+          has_from_or_to = 1
+        } else if (toks[i] == "port" && i < n) {
+          has_port_kw = 1
           if (port_hits_kit(toks[i + 1])) matched = 1
-        } else if (!has_port_kw && toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
-          if (port_hits_kit(toks[i])) matched = 1
+        } else if (toks[i] == "app" && i < n) {
+          has_app_kw = 1
+          if (toks[i + 1] ~ /^(nginx|apache|caddy|www|http|https|bind9|dns|domain)/) matched = 1
         }
       }
-      if (matched || all_ports_rule) {
-        print "  [added]  " $0
+      if (!has_port_kw && !has_app_kw) {
+        for (i = 1; i <= n; i++) {
+          if (toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
+            if (port_hits_kit(toks[i])) matched = 1
+          } else if (toks[i] ~ /^(nginx|apache|caddy|www|http|https|bind9|dns|domain)$/) {
+            matched = 1
+          }
+        }
+        if ((clean_line ~ /(nginx|apache|caddy|www|bind9)/) && !has_from_or_to) {
+          matched = 1
+        }
       }
+      all_ports_rule = ((has_from_or_to || has_in_on) && !has_port_kw && !has_app_kw)
+      if (!matched && !all_ports_rule) next
+      if (owner_ip != "" && src_tok == tolower(owner_ip) && !all_ports_rule && !has_in_on) next
+      print "  [added]  " raw
     }
   ' <<< "$added_txt"
 }
 
-ssh_port_has_existing_allow() {
+ipv4_to_int() {
+  local ip="$1" a b c d
+  if ! [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    return 1
+  fi
+  IFS='.' read -r a b c d <<< "$ip"
+  if (( 10#$a > 255 || 10#$b > 255 || 10#$c > 255 || 10#$d > 255 )); then
+    return 1
+  fi
+  printf '%%u\n' "$(( ( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ) & 0xFFFFFFFF ))"
+}
+
+client_ip_matches_rule_src() {
+  local client_ip="$1"
+  local src="$2"
+  if [[ "$src" == "ANY" ]]; then
+    return 0
+  fi
+  if [[ "$src" == "ANY_V4" ]]; then
+    [[ "$client_ip" != *:* ]] && return 0
+    return 1
+  fi
+  if [[ "$src" == "ANY_V6" ]]; then
+    [[ "$client_ip" == *:* ]] && return 0
+    return 1
+  fi
+  if [[ "$client_ip" == *:* ]]; then
+    local c_lc s_lc
+    c_lc="$(tr '[:upper:]' '[:lower:]' <<< "$client_ip")"
+    s_lc="$(tr '[:upper:]' '[:lower:]' <<< "$src")"
+    [[ "$c_lc" == "$s_lc" ]] && return 0
+    return 1
+  fi
+  local base="${src%%%%/*}" prefix="32"
+  if [[ "$src" == */* ]]; then
+    prefix="${src#*/}"
+    if ! [[ "$prefix" =~ ^[0-9]+$ ]] || (( 10#$prefix < 0 || 10#$prefix > 32 )); then
+      return 1
+    fi
+  fi
+  local c_int b_int mask
+  c_int="$(ipv4_to_int "$client_ip")" || return 1
+  b_int="$(ipv4_to_int "$base")" || return 1
+  if (( 10#$prefix == 0 )); then
+    return 0
+  fi
+  mask=$(( (0xFFFFFFFF << (32 - 10#$prefix)) & 0xFFFFFFFF ))
+  (( (c_int & mask) == (b_int & mask) ))
+}
+
+extract_ssh_rule_sources() {
   local ssh_p="$1"
-  local status_txt="${2:-}"
-  local added_txt="${3:-}"
+  local ufw_active="$2"
+  local status_txt="${3:-}"
+  local added_txt="${4:-}"
 
-  if awk -v p="$ssh_p" '
-    function spec_covers_tcp(spec, port,    proto, clean, n, arr, i, bounds) {
-      if (spec ~ /\/udp$/) return 0
-      clean = spec
-      sub(/\/tcp$/, "", clean)
-      n = split(clean, arr, ",")
-      for (i = 1; i <= n; i++) {
-        if (arr[i] == port) return 1
-        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
-          split(arr[i], bounds, ":")
-          if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
+  if (( ufw_active == 1 )); then
+    awk -v p="$ssh_p" '
+      function spec_covers_tcp(spec, port,    clean, n, arr, i, bounds) {
+        if (spec ~ /\/udp$/) return 0
+        clean = spec
+        sub(/\/tcp$/, "", clean)
+        n = split(clean, arr, ",")
+        for (i = 1; i <= n; i++) {
+          if (arr[i] == port) return 1
+          if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+            split(arr[i], bounds, ":")
+            if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
+          }
+        }
+        return 0
+      }
+      /(ALLOW|LIMIT)/ && !/(ALLOW|LIMIT)[[:space:]]+OUT/ {
+        line = $0
+        sub(/#.*$/, "", line)
+        act_pos = 0
+        p_allow = index(line, "ALLOW")
+        p_limit = index(line, "LIMIT")
+        if (p_allow > 0 && (p_limit == 0 || p_allow < p_limit)) act_pos = p_allow
+        else if (p_limit > 0) act_pos = p_limit
+        if (act_pos == 0) next
+        target = tolower(substr(line, 1, act_pos - 1))
+        rest = substr(line, act_pos + 5)
+        sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+        is_v6 = (target ~ /\(v6\)/ || rest ~ /\(v6\)/)
+        has_iface = (target ~ /(^|[[:space:]])on[[:space:]]+/ || rest ~ /(^|[[:space:]])on[[:space:]]+/)
+        covers = 0
+        if (target ~ /(^|[^a-z])(anywhere|any|0\.0\.0\.0\/0|::\/0)([^a-z0-9]|$)/) covers = 1
+        if (p == "22" && target ~ /(openssh|(^|[^a-z])ssh([^a-z]|$))/) covers = 1
+        n = split(target, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (spec_covers_tcp(toks[i], p)) covers = 1
+        }
+        if (!covers) next
+        if (has_iface) {
+          print "UNPARSEABLE:" $0
+        } else if (rest ~ /^(Anywhere|Anywhere[[:space:]]+\(v6\)|0\.0\.0\.0\/0|::\/0|any)$/) {
+          if (is_v6 || rest == "::/0") print "ANY_V6"
+          else print "ANY_V4"
+        } else if (rest ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
+          print rest
+        } else {
+          print "UNPARSEABLE:" $0
         }
       }
-      return 0
-    }
-    /ALLOW/ && !/ALLOW OUT/ {
-      pos = index($0, "ALLOW")
-      if (pos == 0) next
-      target = tolower(substr($0, 1, pos - 1))
-      if (p == "22" && target ~ /(openssh|(^|[^a-z])ssh([^a-z]|$))/) { found = 1; exit }
-      n = split(target, toks, /[[:space:]]+/)
-      for (i = 1; i <= n; i++) {
-        if (spec_covers_tcp(toks[i], p)) { found = 1; exit }
+    ' <<< "$status_txt"
+  else
+    awk -v p="$ssh_p" '
+      function strip_added_comments(s,    out) {
+        out = s
+        sub(/#.*$/, "", out)
+        gsub(/[[:space:]]+comment[[:space:]]+\x27[^\x27]*\x27/, "", out)
+        gsub(/[[:space:]]+comment[[:space:]]+"[^"]*"/, "", out)
+        gsub(/[[:space:]]+comment[[:space:]]+[^[:space:]]+/, "", out)
+        return out
       }
-    }
-    END { exit(found ? 0 : 1) }
-  ' <<< "$status_txt"; then
-    return 0
+      function spec_covers_tcp(spec, port,    clean, n, arr, i, bounds) {
+        if (spec ~ /\/udp$/) return 0
+        clean = spec
+        sub(/\/tcp$/, "", clean)
+        n = split(clean, arr, ",")
+        for (i = 1; i <= n; i++) {
+          if (arr[i] == port) return 1
+          if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+            split(arr[i], bounds, ":")
+            if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
+          }
+        }
+        return 0
+      }
+      /^[[:space:]]*ufw[[:space:]]+/ {
+        raw = $0
+        line = tolower(strip_added_comments($0))
+        if (line !~ /ufw[[:space:]]+(allow|limit)([[:space:]]|$)/) next
+        if (line ~ /ufw[[:space:]]+(allow|limit)[[:space:]]+out([[:space:]]|$)/) next
+        if (line ~ /(^|[[:space:]])proto[[:space:]]+udp([[:space:]]|$)/) next
+        clean_line = line
+        gsub(/["\x27]/, "", clean_line)
+        has_iface = (clean_line ~ /(allow|limit)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
+        has_port_kw = (clean_line ~ /(^|[[:space:]])port[[:space:]]+/)
+        has_app_kw = (clean_line ~ /(^|[[:space:]])app[[:space:]]+/)
+        has_from_or_to = (clean_line ~ /(^|[[:space:]])(from|to)[[:space:]]+/)
+        n = split(clean_line, toks, /[[:space:]]+/)
+        src = "ANY"
+        covers = 0
+        if (p == "22" && clean_line ~ /(openssh|(^|[[:space:]])ssh([[:space:]]|$))/) covers = 1
+        for (i = 1; i <= n; i++) {
+          if (toks[i] == "from" && i < n) {
+            src = toks[i + 1]
+          } else if (toks[i] == "port" && i < n) {
+            if (spec_covers_tcp(toks[i + 1], p)) covers = 1
+          } else if (!has_port_kw && !has_app_kw && toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
+            if (spec_covers_tcp(toks[i], p)) covers = 1
+          }
+        }
+        if ((has_from_or_to || has_iface) && !has_port_kw && !has_app_kw) covers = 1
+        if (!covers) next
+        if (has_iface) {
+          print "UNPARSEABLE:" raw
+        } else if (src == "ANY" || src == "any" || src == "anywhere") {
+          print "ANY"
+        } else if (src == "0.0.0.0/0") {
+          print "ANY_V4"
+        } else if (src == "::/0") {
+          print "ANY_V6"
+        } else if (src ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
+          print src
+        } else {
+          print "UNPARSEABLE:" raw
+        }
+      }
+    ' <<< "$added_txt"
   fi
-
-  if awk -v p="$ssh_p" '
-    function spec_covers_tcp(spec, port,    clean, n, arr, i, bounds) {
-      if (spec ~ /\/udp$/) return 0
-      clean = spec
-      sub(/\/tcp$/, "", clean)
-      n = split(clean, arr, ",")
-      for (i = 1; i <= n; i++) {
-        if (arr[i] == port) return 1
-        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
-          split(arr[i], bounds, ":")
-          if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
-        }
-      }
-      return 0
-    }
-    /^[[:space:]]*ufw[[:space:]]+/ {
-      line = tolower($0)
-      if (line !~ /ufw[[:space:]]+allow([[:space:]]|$)/) next
-      if (line ~ /ufw[[:space:]]+allow[[:space:]]+out([[:space:]]|$)/) next
-      if (line ~ /(^|[[:space:]])proto[[:space:]]+udp([[:space:]]|$)/) next
-      gsub(/["'\'']/, "", line)
-      if (p == "22" && line ~ /(openssh|(^|[[:space:]])ssh([[:space:]]|$))/) { found = 1; exit }
-      has_port_kw = (line ~ /(^|[[:space:]])port[[:space:]]+/)
-      n = split(line, toks, /[[:space:]]+/)
-      for (i = 1; i <= n; i++) {
-        if (toks[i] == "port" && i < n) {
-          if (spec_covers_tcp(toks[i + 1], p)) { found = 1; exit }
-        } else if (!has_port_kw && toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
-          if (spec_covers_tcp(toks[i], p)) { found = 1; exit }
-        }
-      }
-    }
-    END { exit(found ? 0 : 1) }
-  ' <<< "$added_txt"; then
-    return 0
-  fi
-
-  return 1
 }
 
 # 4. Pre-flight UFW check (covers both active 'ufw status' and inactive 'ufw show added').
 EXISTING_UFW="$(LC_ALL=C ufw status 2>/dev/null || true)"
 ADDED_UFW="$(LC_ALL=C ufw show added 2>/dev/null || true)"
-WIDE_RULES="$(find_wide_ufw_rules "$EXISTING_UFW" "$ADDED_UFW" "1")"
+UFW_WAS_ACTIVE=0
+if grep -q '^Status: active' <<< "$EXISTING_UFW"; then
+  UFW_WAS_ACTIVE=1
+fi
 
-if [[ -n "$WIDE_RULES" ]]; then
-  echo "Error: existing UFW configuration contains wide public allow rules covering ports 53, 80, or 443:" >&2
-  echo "$WIDE_RULES" >&2
-  echo "A narrow rule for $ALLOWED_IP will NOT override an older 'Anywhere' allow rule (even if UFW was previously inactive)." >&2
-  echo "Delete those wide UFW rules first (ufw show added / ufw delete ...); --force never allows an open DNS resolver or open SNI-proxy." >&2
+FOREIGN_PRE="$(find_non_owner_kit_ufw_rules "$EXISTING_UFW" "$ADDED_UFW" "1" "$ALLOWED_IP")"
+if [[ -n "$FOREIGN_PRE" ]]; then
+  echo "Error: existing UFW configuration already opens ports 53, 80, or 443 beyond $ALLOWED_IP:" >&2
+  echo "$FOREIGN_PRE" >&2
+  echo "A narrow rule for $ALLOWED_IP will NOT override an older 'Anywhere' or third-party rule (even if UFW was inactive)." >&2
+  echo "Delete those UFW rules first (ufw show added / ufw delete ...); --force never allows exposing ports 53, 80, or 443." >&2
   exit 1
 fi
 
-echo "Ensuring SSH (${SSH_PORTS[*]}) access is preserved and removing previous sator-smart-dns rules..."
+# Verify SSH safety for every detected SSH port BEFORE changing any UFW rules.
+declare -a SSH_PORTS_TO_ADD=()
 for port in "${SSH_PORTS[@]}"; do
-  if ssh_port_has_existing_allow "$port" "$EXISTING_UFW" "$ADDED_UFW"; then
-    echo "Preserving existing UFW allow rule for SSH port ${port}/tcp (source restrictions kept intact)."
+  RULE_SRCS="$(extract_ssh_rule_sources "$port" "$UFW_WAS_ACTIVE" "$EXISTING_UFW" "$ADDED_UFW")"
+  if [[ -z "$RULE_SRCS" ]]; then
+    SSH_PORTS_TO_ADD+=("$port")
+    continue
+  fi
+
+  HAS_UNPARSEABLE=0
+  HAS_ANY_V4=0
+  while IFS= read -r s; do
+    [[ -z "$s" ]] && continue
+    if [[ "$s" == UNPARSEABLE:* ]]; then
+      HAS_UNPARSEABLE=1
+    elif [[ "$s" == "ANY" || "$s" == "ANY_V4" ]]; then
+      HAS_ANY_V4=1
+    fi
+  done <<< "$RULE_SRCS"
+
+  if (( ${#SSH_CLIENT_IPS[@]} > 0 )); then
+    for cip in "${SSH_CLIENT_IPS[@]}"; do
+      COVERED=0
+      while IFS= read -r s; do
+        [[ -z "$s" || "$s" == UNPARSEABLE:* ]] && continue
+        if client_ip_matches_rule_src "$cip" "$s"; then
+          COVERED=1
+          break
+        fi
+      done <<< "$RULE_SRCS"
+      if (( COVERED == 0 )); then
+        echo "Error: existing UFW rule(s) for SSH port ${port}/tcp restrict access and do NOT cover your current SSH client IP (${cip})." >&2
+        echo "Refusing to enable or modify UFW to prevent locking you out of SSH. Update your UFW SSH rule for ${cip} first." >&2
+        exit 1
+      fi
+    done
+    echo "Preserving existing UFW ALLOW/LIMIT rule for SSH port ${port}/tcp (verified for current SSH client: ${SSH_CLIENT_IPS[*]})."
   else
-    ufw allow "${port}/tcp" >/dev/null
+    if (( HAS_UNPARSEABLE == 1 )); then
+      echo "Error: existing UFW rule for SSH port ${port}/tcp could not be verified safely:" >&2
+      echo "$RULE_SRCS" >&2
+      echo "Refusing to modify UFW without knowing your current SSH client IP. Re-run with SSH_CLIENT_IP=<your_ip> or adjust UFW manually." >&2
+      exit 1
+    fi
+    if (( HAS_ANY_V4 == 0 && UFW_WAS_ACTIVE == 0 )); then
+      echo "Error: UFW is currently inactive and contains a source-restricted rule for SSH port ${port}/tcp, while current SSH client IP could not be detected." >&2
+      echo "Refusing to enable UFW blindly to avoid locking you out. Re-run with SSH_CLIENT_IP=<your_ip> or verify 'ufw show added'." >&2
+      exit 1
+    fi
+    echo "Preserving existing UFW ALLOW/LIMIT rule for SSH port ${port}/tcp (source/rate restrictions kept intact)."
   fi
 done
 
-# Delete old sator-smart-dns rules in reverse numerical order (handles both [ 1]..[ 9] and [10+]).
-declare -a OLD_RULES=()
-while IFS= read -r num; do
-  if [[ -n "$num" ]]; then
-    OLD_RULES+=("$num")
-  fi
-done < <(LC_ALL=C ufw status numbered | sed -n 's/^\[ *\([0-9][0-9]*\)\].*sator-smart-dns.*/\1/p' | sort -rn)
-if (( ${#OLD_RULES[@]} > 0 )); then
-  for num in "${OLD_RULES[@]}"; do
-    ufw --force delete "$num" >/dev/null
+echo "Ensuring SSH (${SSH_PORTS[*]}) access is preserved and removing previous sator-smart-dns rules..."
+if (( ${#SSH_PORTS_TO_ADD[@]} > 0 )); then
+  for port in "${SSH_PORTS_TO_ADD[@]}"; do
+    ufw allow "${port}/tcp" >/dev/null
   done
+fi
+
+# Delete old sator-smart-dns rules from 'ufw show added' (works even when UFW is Status: inactive!).
+while IFS= read -r del_spec; do
+  [[ -z "$del_spec" ]] && continue
+  # shellcheck disable=SC2086
+  ufw --force delete $del_spec >/dev/null
+done < <(awk '
+  /^[[:space:]]*ufw[[:space:]]+/ && /sator-smart-dns/ {
+    line = $0
+    sub(/^[[:space:]]*ufw[[:space:]]+/, "", line)
+    sub(/#.*$/, "", line)
+    gsub(/[[:space:]]+comment[[:space:]]+\x27[^\x27]*\x27/, "", line)
+    gsub(/[[:space:]]+comment[[:space:]]+"[^"]*"/, "", line)
+    gsub(/[[:space:]]+comment[[:space:]]+[^[:space:]]+/, "", line)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+    if (line ~ /^(route[[:space:]]+)?(allow|limit)[[:space:]]+/) print line
+  }
+' <<< "$ADDED_UFW")
+
+# Also delete any numbered sator-smart-dns rules in active 'ufw status numbered' (reverse numerical order).
+delete_numbered_sator_rules() {
+  local except_ip="${1:-}"
+  local -a nums=()
+  local num
+  while IFS= read -r num; do
+    [[ -n "$num" ]] && nums+=("$num")
+  done < <(LC_ALL=C ufw status numbered | awk -v keep_ip="$except_ip" '
+    /sator-smart-dns/ && match($0, /^\[ *[0-9]+\]/) {
+      hdr = substr($0, RSTART, RLENGTH)
+      gsub(/[\[\] ]/, "", hdr)
+      line = $0
+      sub(/^\[ *[0-9]+\][[:space:]]*/, "", line)
+      sub(/#.*$/, "", line)
+      if (keep_ip != "") {
+        n = split(line, t, /[[:space:]]+/)
+        matched_keep = 0
+        for (i = 1; i <= n; i++) {
+          if (t[i] == keep_ip) matched_keep = 1
+        }
+        if (matched_keep) next
+      }
+      print hdr
+    }
+  ' | sort -rn)
+  if (( ${#nums[@]} > 0 )); then
+    for num in "${nums[@]}"; do
+      ufw --force delete "$num" >/dev/null
+    done
+  fi
+}
+
+if (( UFW_WAS_ACTIVE == 1 )); then
+  delete_numbered_sator_rules ""
 fi
 
 ufw default deny incoming
@@ -754,10 +1059,21 @@ ufw allow from "$ALLOWED_IP" to any port 443 proto tcp comment "sator-smart-dns"
 
 ufw --force enable
 
-# 5. Strict post-verification: all 4 exact rules (53/udp, 53/tcp, 80/tcp, 443/tcp) exist for exact token ALLOWED_IP,
-#    and NO wide rules exist on 53, 80, or 443 (including ranges, profiles, or Anywhere-to-Anywhere).
+# Once UFW is active, sweep any stale sator-smart-dns rule whose source IP differs from ALLOWED_IP.
+delete_numbered_sator_rules "$ALLOWED_IP"
+
+# 5. Strict post-verification:
+#    - UFW is active;
+#    - all 4 exact rules (53/udp, 53/tcp, 80/tcp, 443/tcp) exist for exact token ALLOWED_IP;
+#    - NO rule in 'ufw status' or 'ufw show added' opens 53, 80, or 443 to ANY address other than ALLOWED_IP
+#      (neither Anywhere nor a previous home IP).
 FINAL_UFW="$(LC_ALL=C ufw status)"
 FINAL_ADDED="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+
+if ! grep -q '^Status: active' <<< "$FINAL_UFW"; then
+  echo "Error: UFW verification failed: firewall is not active after 'ufw --force enable'." >&2
+  exit 1
+fi
 
 for req_port in "53/udp" "53/tcp" "80/tcp" "443/tcp"; do
   if ! awk -v p="$req_port" -v ip="$ALLOWED_IP" '
@@ -784,10 +1100,10 @@ for req_port in "53/udp" "53/tcp" "80/tcp" "443/tcp"; do
   fi
 done
 
-WIDE_FINAL="$(find_wide_ufw_rules "$FINAL_UFW" "$FINAL_ADDED" "0")"
-if [[ -n "$WIDE_FINAL" ]]; then
-  echo "Error: UFW verification failed: ports 53, 80, or 443 are still open beyond $ALLOWED_IP:" >&2
-  echo "$WIDE_FINAL" >&2
+FOREIGN_FINAL="$(find_non_owner_kit_ufw_rules "$FINAL_UFW" "$FINAL_ADDED" "0" "$ALLOWED_IP")"
+if [[ -n "$FOREIGN_FINAL" ]]; then
+  echo "Error: UFW verification failed: ports 53, 80, or 443 are still accessible beyond $ALLOWED_IP:" >&2
+  echo "$FOREIGN_FINAL" >&2
   exit 1
 fi
 

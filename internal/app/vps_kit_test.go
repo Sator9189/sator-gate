@@ -103,7 +103,8 @@ func TestGenerateVPSKitArchiveContentsAndSecurity(t *testing.T) {
 	if !strings.Contains(fw, `DEFAULT_ALLOWED_IP="95.165.12.44"`) ||
 		!strings.Contains(fw, "ufw default deny incoming") ||
 		!strings.Contains(fw, `ufw allow from "$ALLOWED_IP" to any port 53 proto udp`) ||
-		!strings.Contains(fw, `sed -n 's/^\[ *\([0-9][0-9]*\)\].*sator-smart-dns.*/\1/p'`) ||
+		!strings.Contains(fw, "delete_numbered_sator_rules") ||
+		strings.Contains(fw, "%!") ||
 		strings.Contains(fw, `delete "$num" >/dev/null 2>&1 || true`) ||
 		strings.Contains(fw, `delete "$num" >/dev/null || true`) {
 		t.Fatalf("unexpected setup-firewall.sh:\n%s", fw)
@@ -112,7 +113,7 @@ func TestGenerateVPSKitArchiveContentsAndSecurity(t *testing.T) {
 		t.Fatalf("setup-firewall.sh should be executable, got mode %o", modes["sator-smart-dns/setup-firewall.sh"])
 	}
 	readme := files["sator-smart-dns/README.txt"]
-	if strings.ContainsAny(readme, "—–") ||
+	if strings.ContainsAny(readme, "\u2014\u2013") ||
 		!strings.Contains(readme, "203.0.113.10") ||
 		!strings.Contains(readme, "95.165.12.44") ||
 		!strings.Contains(readme, "unzip -o sator-smart-dns-vps.zip\n  cd sator-smart-dns") ||
@@ -139,7 +140,7 @@ func TestGenerateVPSKitArchiveContentsAndSecurity(t *testing.T) {
 			b, _ := io.ReadAll(rc)
 			_ = rc.Close()
 			enTxt := string(b)
-			if strings.ContainsAny(enTxt, "—–") ||
+			if strings.ContainsAny(enTxt, "\u2014\u2013") ||
 				!strings.Contains(enTxt, "95.165.12.0/24") ||
 				!strings.Contains(enTxt, "unzip -o sator-smart-dns-vps.zip\n  cd sator-smart-dns") ||
 				strings.Contains(enTxt, "unzip -o sator-smart-dns-vps.zip -d") ||
@@ -230,8 +231,28 @@ func TestFirewallScriptSSHSafetyPortsAndForceFlags(t *testing.T) {
 	}
 
 	ufwLog := filepath.Join(dir, "ufw.log")
-	ufwState := filepath.Join(dir, "ufw.state")
-	ufwAdded := filepath.Join(dir, "ufw.added")
+	ufwRules := filepath.Join(dir, "ufw.rules")     // TSV: "<added_cmd>\t<status_line>"
+	ufwEnabled := filepath.Join(dir, "ufw.enabled") // "1" = active, "0" = inactive
+
+	setUFW := func(active bool, entries ...[2]string) {
+		flag := "0"
+		if active {
+			flag = "1"
+		}
+		if err := os.WriteFile(ufwEnabled, []byte(flag), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var sb strings.Builder
+		for _, e := range entries {
+			sb.WriteString(e[0])
+			sb.WriteByte('\t')
+			sb.WriteString(e[1])
+			sb.WriteByte('\n')
+		}
+		if err := os.WriteFile(ufwRules, []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	writeMock("sshd", `if [[ "${1:-}" == "-T" ]]; then
   if [[ -n "${MOCK_SSHD_RAW:-}" ]]; then
@@ -240,7 +261,22 @@ func TestFirewallScriptSSHSafetyPortsAndForceFlags(t *testing.T) {
     printf 'port %s\n' "${MOCK_SSHD_PORT:-}"
   fi
 fi`)
-	writeMock("docker", `echo ""`)
+	writeMock("docker", `
+if [[ "${1:-}" == "ps" ]]; then
+  printf '%s' "${MOCK_DOCKER_NAMES:-}"
+  exit 0
+fi
+if [[ "${1:-}" == "inspect" ]]; then
+  cname=""
+  for cname in "$@"; do :; done
+  if [[ "$cname" == "sator-dnsmasq" ]]; then
+    printf '%s\n' "${MOCK_DNSMASQ_PID:-}"
+  elif [[ "$cname" == "sator-sniproxy" ]]; then
+    printf '%s\n' "${MOCK_SNIPROXY_PID:-}"
+  fi
+  exit 0
+fi
+`)
 	writeMock("ss", `
 if [[ "${MOCK_SS_FAIL:-}" == "1" ]]; then
   echo "ss: netlink error" >&2
@@ -254,51 +290,80 @@ elif [[ "$*" == *"tnp"* ]]; then
   printf '%s' "${MOCK_SS_ESTAB:-}"
 fi
 `)
+	// Stateful UFW simulator: inactive UFW hides rules from 'ufw status' / 'ufw status numbered',
+	// exposes them in 'ufw show added', and activates all remaining rules upon 'ufw --force enable'.
 	writeMock("ufw", `
 echo "$*" >> "`+ufwLog+`"
+RULES_FILE="`+ufwRules+`"
+EN_FILE="`+ufwEnabled+`"
+touch "$RULES_FILE"
+[[ -f "$EN_FILE" ]] || printf '1' > "$EN_FILE"
+IS_ACTIVE="$(cat "$EN_FILE")"
+
 if [[ "${1:-}" == "show" && "${2:-}" == "added" ]]; then
   echo "Added user rules (see 'ufw status' for running firewall):"
-  if [[ -f "`+ufwAdded+`" ]]; then cat "`+ufwAdded+`"; fi
+  awk -F'\t' 'NF >= 1 && $1 != "" { print $1 }' "$RULES_FILE"
   exit 0
 fi
 if [[ "${1:-}" == "status" && "${2:-}" == "numbered" ]]; then
-  if [[ "${MOCK_UFW_INACTIVE:-}" == "1" ]]; then
-    echo "Status: inactive"
-    exit 0
-  fi
-  if [[ -f "`+ufwState+`" ]]; then
-    nl -ba -w2 -s'] ' "`+ufwState+`" | sed 's/^/[/'
-  fi
-  exit 0
-fi
-if [[ "${1:-}" == "status" ]]; then
-  if [[ "${MOCK_UFW_INACTIVE:-}" == "1" ]]; then
+  if [[ "$IS_ACTIVE" != "1" ]]; then
     echo "Status: inactive"
     exit 0
   fi
   echo "Status: active"
-  if [[ -f "`+ufwState+`" ]]; then cat "`+ufwState+`"; fi
+  awk -F'\t' 'NF >= 2 && $2 != "" { n++; printf "[%2d] %s\n", n, $2 }' "$RULES_FILE"
+  exit 0
+fi
+if [[ "${1:-}" == "status" ]]; then
+  if [[ "$IS_ACTIVE" != "1" ]]; then
+    echo "Status: inactive"
+    exit 0
+  fi
+  echo "Status: active"
+  awk -F'\t' 'NF >= 2 && $2 != "" { print $2 }' "$RULES_FILE"
   exit 0
 fi
 if [[ "${1:-}" == "--force" && "${2:-}" == "enable" ]]; then
+  printf '1' > "$EN_FILE"
+  exit 0
+fi
+if [[ "${1:-}" == "default" ]]; then
   exit 0
 fi
 if [[ "${1:-}" == "--force" && "${2:-}" == "delete" ]]; then
   if [[ "${MOCK_UFW_FAIL_DELETE:-}" == "1" ]]; then exit 1; fi
-  num="${3:-}"
-  if [[ -f "`+ufwState+`" ]]; then
-    sed "${num}d" "`+ufwState+`" > "`+ufwState+`.tmp" && mv "`+ufwState+`.tmp" "`+ufwState+`"
+  arg3="${3:-}"
+  if [[ "$arg3" =~ ^[0-9]+$ ]]; then
+    if [[ "$IS_ACTIVE" != "1" ]]; then
+      echo "ERROR: Firewall is inactive" >&2
+      exit 1
+    fi
+    sed "${arg3}d" "$RULES_FILE" > "${RULES_FILE}.tmp" && mv "${RULES_FILE}.tmp" "$RULES_FILE"
+    exit 0
   fi
+  shift 2
+  spec="$*"
+  awk -F'\t' -v sp="$spec" '
+    {
+      cmd = $1
+      sub(/^ufw[[:space:]]+/, "", cmd)
+      gsub(/[[:space:]]+comment[[:space:]]+\x27[^\x27]*\x27/, "", cmd)
+      gsub(/[[:space:]]+comment[[:space:]]+"[^"]*"/, "", cmd)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cmd)
+      if (cmd == sp) next
+      print $0
+    }
+  ' "$RULES_FILE" > "${RULES_FILE}.tmp" && mv "${RULES_FILE}.tmp" "$RULES_FILE"
   exit 0
 fi
 if [[ "${1:-}" == "allow" && "${2:-}" == "from" ]]; then
   ip="$3"; port="$7"; proto="$9"
   if [[ -n "${MOCK_UFW_WRITE_IP_OVERRIDE:-}" ]]; then ip="$MOCK_UFW_WRITE_IP_OVERRIDE"; fi
-  echo "${port}/${proto} ALLOW IN ${ip} # sator-smart-dns" >> "`+ufwState+`"
+  printf "ufw allow from %s to any port %s proto %s comment 'sator-smart-dns'\t%s/%s ALLOW IN %s # sator-smart-dns\n" "$ip" "$port" "$proto" "$port" "$proto" "$ip" >> "$RULES_FILE"
   exit 0
 fi
 if [[ "${1:-}" == "allow" ]]; then
-  echo "${2} ALLOW IN Anywhere" >> "`+ufwState+`"
+  printf "ufw allow %s\t%s ALLOW IN Anywhere\n" "$2" "$2" >> "$RULES_FILE"
   exit 0
 fi
 `)
@@ -327,8 +392,7 @@ fi
 	}
 
 	// 0b. Broken or missing 'ss' aborts before touching UFW.
-	_ = os.Remove(ufwState)
-	_ = os.Remove(ufwAdded)
+	setUFW(true)
 	out, err := runFW([]string{"MOCK_SS_FAIL=1", "SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22"})
 	if err == nil || !strings.Contains(out, "failed to inspect") {
 		t.Fatalf("expected error when ss fails, got err=%v out=%s", err, out)
@@ -346,50 +410,143 @@ fi
 		t.Fatal("ufw must not be invoked when SSH port detection fails")
 	}
 
-	// 2. Non-standard SSH ports: ListenAddress 0.0.0.0:2222 (even when sshd -T also prints default port 22)
-	//    + established sshd session on 22022 under sudo (empty SSH_CONNECTION); loopback 127.0.0.53:53 ignored.
-	_ = os.WriteFile(ufwState, []byte("53/udp ALLOW IN 91.1.1.1 # sator-smart-dns\n"), 0o600)
+	// 2. Non-standard SSH ports: ListenAddress 0.0.0.0:2222 + OpenSSH 9.8+ 'sshd-session' on 22022 under sudo;
+	//    loopback 127.0.0.53:53 ignored.
+	setUFW(true, [2]string{
+		"ufw allow from 91.1.1.1 to any port 53 proto udp comment 'sator-smart-dns'",
+		"53/udp ALLOW IN 91.1.1.1 # sator-smart-dns",
+	})
 	out, err = runFW([]string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_RAW=port 22\nlistenaddress 0.0.0.0:2222\n",
 		"SSH_CONNECTION=",
 		"MOCK_SS_TCP=LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=10,fd=3))\n",
-		"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22022 95.165.12.44:54321 users:((\"sshd\",pid=88,fd=4))\n",
+		"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22022 95.165.12.44:54321 users:((\"sshd-session\",pid=88,fd=4))\n",
 		"MOCK_SS_UDP=UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=9,fd=12))\n",
 	})
 	if err != nil {
-		t.Fatalf("expected success on ListenAddress + established SSH ports, got err=%v\n%s", err, out)
+		t.Fatalf("expected success on ListenAddress + sshd-session SSH ports, got err=%v\n%s", err, out)
 	}
 	logBytes, _ := os.ReadFile(ufwLog)
 	logStr := string(logBytes)
-	if !strings.Contains(logStr, "allow 2222/tcp") || !strings.Contains(logStr, "allow 22022/tcp") || strings.Contains(logStr, "allow 22/tcp") || !strings.Contains(logStr, "--force delete 1") {
-		t.Fatalf("expected 2222 & 22022 opened (without dead 22) and old rule deleted, ufw log:\n%s", logStr)
+	if !strings.Contains(logStr, "allow 2222/tcp") || !strings.Contains(logStr, "allow 22022/tcp") || strings.Contains(logStr, "allow 22/tcp") {
+		t.Fatalf("expected 2222 & 22022 opened (without dead 22), ufw log:\n%s", logStr)
 	}
 
-	// 2b. Existing restricted SSH rule (admin IP only) is PRESERVED and NOT widened to Anywhere!
-	_ = os.WriteFile(ufwState, []byte("2222/tcp ALLOW IN 198.51.100.10\n"), 0o600)
-	out, err = runFW([]string{
-		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
-		"MOCK_SSHD_PORT=2222",
-	})
-	if err != nil {
-		t.Fatalf("expected success when preserving restricted SSH rule, got err=%v\n%s", err, out)
-	}
-	logBytes, _ = os.ReadFile(ufwLog)
-	if strings.Contains(string(logBytes), "allow 2222/tcp") || !strings.Contains(out, "Preserving existing UFW allow rule for SSH port 2222/tcp") {
-		t.Fatalf("restricted SSH rule was widened to Anywhere! log:\n%s\nout:\n%s", string(logBytes), out)
-	}
-
-	// 3. External port 53 occupied by named / port 443 occupied by nginx -> both abort before modifying UFW.
-	_ = os.Remove(ufwState)
+	// 2b. Codex 1.1 + Claude 3.2: UFW is INACTIVE (Status: inactive) with saved SATOR rules for old IP A (91.1.1.1)
+	//     PLUS owner's custom rule with 'https' in comment (`ufw allow 8443/tcp comment 'admin https panel'`).
+	//     Switching to new IP B (95.165.12.44) must remove old IP A, preserve custom 8443 rule, and leave ONLY B on 53/80/443!
+	setUFW(false,
+		[2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"},
+		[2]string{"ufw allow 8443/tcp comment 'admin https panel'", "8443/tcp ALLOW IN Anywhere # admin https panel"},
+		[2]string{"ufw allow from 91.1.1.1 to any port 53 proto udp comment 'sator-smart-dns'", "53/udp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+		[2]string{"ufw allow from 91.1.1.1 to any port 53 proto tcp comment 'sator-smart-dns'", "53/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+		[2]string{"ufw allow from 91.1.1.1 to any port 80 proto tcp comment 'sator-smart-dns'", "80/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+		[2]string{"ufw allow from 91.1.1.1 to any port 443 proto tcp comment 'sator-smart-dns'", "443/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+	)
 	out, err = runFW([]string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_PORT=22",
-		"MOCK_SS_UDP=UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"named\",pid=55,fd=20))\n",
+	}, "95.165.12.44")
+	if err != nil {
+		t.Fatalf("expected inactive UFW IP rotation A->B with 'https' comment on 8443 to succeed, got err=%v\n%s", err, out)
+	}
+	finalRulesBytes, _ := os.ReadFile(ufwRules)
+	finalRulesStr := string(finalRulesBytes)
+	if strings.Contains(finalRulesStr, "91.1.1.1") {
+		t.Fatalf("old home IP A (91.1.1.1) survived inactive UFW rotation!\nrules:\n%s", finalRulesStr)
+	}
+	if !strings.Contains(finalRulesStr, "8443/tcp") || !strings.Contains(finalRulesStr, "95.165.12.44") {
+		t.Fatalf("expected custom 8443 rule preserved and new IP B (95.165.12.44) active, got:\n%s", finalRulesStr)
+	}
+
+	// 2c. Codex 1.2: Existing SSH LIMIT rule restricted to admin IP (198.51.100.10) is PRESERVED and NOT widened to Anywhere!
+	setUFW(true, [2]string{
+		"ufw limit from 198.51.100.10 to any port 2222 proto tcp",
+		"2222/tcp LIMIT IN 198.51.100.10",
+	})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=2222",
+		"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:2222 198.51.100.10:51234 users:((\"sshd-session\",pid=77,fd=4))\n",
+	})
+	if err != nil {
+		t.Fatalf("expected SSH LIMIT rule for current admin IP to succeed, got err=%v\n%s", err, out)
+	}
+	logBytes, _ = os.ReadFile(ufwLog)
+	finalRulesBytes, _ = os.ReadFile(ufwRules)
+	if strings.Contains(string(logBytes), "allow 2222/tcp") || strings.Contains(string(finalRulesBytes), "2222/tcp ALLOW IN Anywhere") {
+		t.Fatalf("SSH LIMIT rule for admin IP was widened to Anywhere!\nlog:\n%s\nrules:\n%s", string(logBytes), string(finalRulesBytes))
+	}
+
+	// 2d. Claude 3.1: Inactive UFW has stale SSH allow rule for old IP (1.2.3.4), while owner is connected from 5.6.7.8 under sudo.
+	//     Must ABORT before 'ufw --force enable' so owner is never locked out!
+	setUFW(false, [2]string{
+		"ufw allow from 1.2.3.4 to any port 22 proto tcp",
+		"22/tcp ALLOW IN 1.2.3.4",
+	})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"SSH_CONNECTION=",
+		"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22 5.6.7.8:60111 users:((\"sshd-session\",pid=99,fd=4))\n",
+	})
+	enBytes, _ := os.ReadFile(ufwEnabled)
+	if err == nil || string(enBytes) != "0" || !strings.Contains(out, "5.6.7.8") {
+		t.Fatalf("expected abort before enabling UFW when stale SSH rule excludes 5.6.7.8, got err=%v enabled=%q out=%s", err, string(enBytes), out)
+	}
+
+	// 2e. Codex 1.2: Unparseable/interface-scoped SSH rule aborts safely before modifying UFW.
+	setUFW(true, [2]string{
+		"ufw limit in on eth9 to any port 22 proto tcp",
+		"22/tcp on eth9 LIMIT IN Anywhere",
+	})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+	})
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected unparseable interface-bound SSH rule to abort safely, got err=%v out=%s", err, out)
+	}
+
+	// 3. Codex 1.3: Host-installed system 'dnsmasq' on external port 53 (when sator-dnsmasq container is NOT running
+	//    or has a different PID) MUST abort; running sator-dnsmasq container (matching PID) MUST succeed!
+	setUFW(true)
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_DOCKER_NAMES=",
+		"MOCK_SS_UDP=UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=412,fd=4))\n",
 	})
 	if err == nil || !strings.Contains(out, "external port 53 is already occupied") {
-		t.Fatalf("expected external port 53 conflict error, got err=%v out=%s", err, out)
+		t.Fatalf("expected host-installed dnsmasq (with stopped container) to fail conflict check, got err=%v out=%s", err, out)
 	}
+	// Host dnsmasq (pid=412) even when sator-dnsmasq (pid=1850) is running -> still detected as conflict!
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_DOCKER_NAMES=sator-dnsmasq\n",
+		"MOCK_DNSMASQ_PID=1850",
+		"MOCK_SS_UDP=UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=412,fd=4))\n",
+	})
+	if err == nil || !strings.Contains(out, "external port 53 is already occupied") {
+		t.Fatalf("expected host dnsmasq PID mismatch (412 != 1850) to fail conflict check, got err=%v out=%s", err, out)
+	}
+	// Running sator-dnsmasq (pid=1850) and sator-sniproxy (pid=1890) matching container PIDs -> recognized and succeeds!
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_DOCKER_NAMES=sator-dnsmasq\nsator-sniproxy\n",
+		"MOCK_DNSMASQ_PID=1850",
+		"MOCK_SNIPROXY_PID=1890",
+		"MOCK_SS_UDP=UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=1850,fd=4))\n",
+		"MOCK_SS_TCP=LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:((\"sniproxy\",pid=1890,fd=6))\n",
+	})
+	if err != nil {
+		t.Fatalf("expected running SATOR containers (matching PIDs) to pass re-install check, got err=%v\n%s", err, out)
+	}
+	// External port 443 occupied by nginx -> aborts before modifying UFW.
+	setUFW(true)
 	out, err = runFW([]string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_PORT=22",
@@ -400,6 +557,7 @@ fi
 	}
 
 	// 4. Other external port (WireGuard 51820/udp): stops without --force, succeeds with `--force 95.165.99.1` and `95.165.99.2 --force`.
+	setUFW(true)
 	wgEnv := []string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_PORT=22",
@@ -419,29 +577,30 @@ fi
 	}
 
 	// 5. Inactive UFW (`Status: inactive`) with pre-added `ufw allow 80` in `ufw show added` MUST fail!
-	_ = os.Remove(ufwState)
-	_ = os.WriteFile(ufwAdded, []byte("ufw allow OpenSSH\nufw allow 80\n"), 0o600)
-	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", "MOCK_UFW_INACTIVE=1"})
+	setUFW(false,
+		[2]string{"ufw allow OpenSSH", "OpenSSH ALLOW IN Anywhere"},
+		[2]string{"ufw allow 80", "80 ALLOW IN Anywhere"},
+	)
+	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22"})
 	if err == nil || !strings.Contains(out, "ufw allow 80") {
 		t.Fatalf("expected inactive UFW with 'ufw allow 80' in show added to abort, got err=%v out=%s", err, out)
 	}
-	_ = os.Remove(ufwAdded)
 
 	// 5b. Wide rules on 443, port ranges covering 53 (1:1000/udp), and general Anywhere ALLOW Anywhere all abort EVEN WITH --force!
-	for _, wideRule := range []string{
-		"443/tcp ALLOW Anywhere\n",
-		"1:1000/udp ALLOW Anywhere\n",
-		"Anywhere ALLOW Anywhere\n",
+	for _, wideEntry := range [][2]string{
+		{"ufw allow 443/tcp", "443/tcp ALLOW Anywhere"},
+		{"ufw allow 1:1000/udp", "1:1000/udp ALLOW Anywhere"},
+		{"ufw allow from any", "Anywhere ALLOW Anywhere"},
 	} {
-		_ = os.WriteFile(ufwState, []byte(wideRule), 0o600)
+		setUFW(true, wideEntry)
 		out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22"}, "--force")
 		if err == nil || strings.Contains(out, "Firewall updated") {
-			t.Fatalf("expected wide rule %q to fail even with --force, got err=%v out=%s", strings.TrimSpace(wideRule), err, out)
+			t.Fatalf("expected wide rule %q to fail even with --force, got err=%v out=%s", wideEntry[1], err, out)
 		}
 	}
 
 	// 5c. Substring IP mismatch in post-verification (95.165.12.4 vs 95.165.12.44) must fail exact token check!
-	_ = os.Remove(ufwState)
+	setUFW(true)
 	out, err = runFW([]string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_PORT=22",
@@ -452,7 +611,10 @@ fi
 	}
 
 	// 6. Failure deleting an old sator-smart-dns rule is NOT suppressed.
-	_ = os.WriteFile(ufwState, []byte("53/udp ALLOW IN 91.1.1.1 # sator-smart-dns\n"), 0o600)
+	setUFW(true, [2]string{
+		"ufw allow from 91.1.1.1 to any port 53 proto udp comment 'sator-smart-dns'",
+		"53/udp ALLOW IN 91.1.1.1 # sator-smart-dns",
+	})
 	out, err = runFW([]string{
 		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 		"MOCK_SSHD_PORT=22",

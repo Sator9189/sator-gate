@@ -1671,4 +1671,51 @@ func TestPerAppRulesDistinctAllowedExitsDoNotPauseEachOther(t *testing.T) {
 	if s.Status != OK || !s.AllowedNow || h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] {
 		t.Fatalf("expected OK & AllowedNow when all apps have satisfied app_rules, got status=%v allowedNow=%v", s.Status, s.AllowedNow)
 	}
+
+	// 4. Codex 1.4b: Dedicated Antigravity rule by exact IP (no countries) MUST NOT be confirmed by
+	//    another service's answer from an unrelated IP! Claude runs (OK), Antigravity stays paused (Unconfirmed).
+	agProc := procs.Proc{PID: 509, Name: "Antigravity", Path: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"}
+	h.p.procs = append(h.p.procs, agProc)
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"claude", "antigravity"}
+		cfg.Allow = config.Allow{}
+		cfg.AppRules = map[string]config.Allow{
+			"claude":      {IPs: []string{"64.137.54.87"}},
+			"antigravity": {IPs: []string{"185.10.10.10"}}, // exact IP only, zero countries
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	sAG := h.g.Snapshot(h.now)
+	if sAG.Status != Suspect || sAG.Reason != Unconfirmed || h.p.frozen[claude.PID] || !h.p.frozen[agProc.PID] {
+		t.Fatalf("expected Claude running and Antigravity paused (Unconfirmed) on unconfirmed exact-IP app_rule, got status=%v reason=%v claudeFrozen=%v agFrozen=%v",
+			sAG.Status, sAG.Reason, h.p.frozen[claude.PID], h.p.frozen[agProc.PID])
+	}
+
+	// Once Antigravity's own rule specifies a country (e.g. DE, or NL soft country policy), Antigravity resumes!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.AppRules["antigravity"] = config.Allow{Countries: []string{"DE"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(time.Second)
+	sAG2 := h.g.Snapshot(h.now)
+	if sAG2.Status != OK || h.p.frozen[claude.PID] || h.p.frozen[agProc.PID] {
+		t.Fatalf("expected both Claude and Antigravity running once Antigravity uses a country rule, got status=%v agFrozen=%v",
+			sAG2.Status, h.p.frozen[agProc.PID])
+	}
+
+	// Empty Allow{} must never authorize a CountryOnly route.
+	if ok, unv := EvalCountryOnlyRoute(config.Allow{}, "DE", "RU"); ok || unv {
+		t.Fatalf("expected empty Allow{} to reject CountryOnly route, got ok=%v unv=%v", ok, unv)
+	}
 }

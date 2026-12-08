@@ -358,7 +358,7 @@ func isGeoBlockedAICountry(cc string) bool {
 //     allowed=true, unverifiedIP=true (does not freeze apps, shown as amber "IP hidden" on map).
 func EvalCountryOnlyRoute(a config.Allow, rtCountry, directCountry string) (allowed, unverifiedIP bool) {
 	cc := strings.ToUpper(strings.TrimSpace(rtCountry))
-	if cc == "" {
+	if cc == "" || a.IsEmpty() {
 		return false, false
 	}
 	if a.MatchesCountry(cc) {
@@ -380,24 +380,115 @@ func countryOnlyBypass(a config.Allow, rtCountry, directCountry string) bool {
 
 func targetRouteService(t procs.Target) string {
 	for _, s := range []string{t.ID, t.Name} {
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "claude":
-			return "claude"
-		case "chatgpt", "codex":
-			return "chatgpt"
-		case "cursor":
-			return "cursor"
-		case "antigravity", "gemini":
-			return "antigravity"
-		case "perplexity":
-			return "perplexity"
-		case "kimi", "kimi code":
-			return "kimi"
-		case "grok":
-			return "grok"
+		if svc := normalizeRouteServiceKey(s); svc != "" {
+			return svc
 		}
 	}
 	return ""
+}
+
+func normalizeRouteServiceKey(s string) string {
+	clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "AI:")))
+	switch clean {
+	case "claude":
+		return "claude"
+	case "chatgpt", "codex":
+		return "chatgpt"
+	case "cursor":
+		return "cursor"
+	case "antigravity", "gemini":
+		return "antigravity"
+	case "perplexity":
+		return "perplexity"
+	case "kimi", "kimi code":
+		return "kimi"
+	case "grok":
+		return "grok"
+	}
+	return ""
+}
+
+// EffectiveRulesForRoute resolves the allowlist rule(s) that govern a specific AI route
+// service under cfg, honoring per-app app_rules identically across Guard and CheckLeaks.
+func EffectiveRulesForRoute(cfg *config.Config, service string) (rules []config.Allow, dedicated bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	svc := normalizeRouteServiceKey(service)
+	if svc != "" {
+		hasOwn := false
+		usesShared := false
+		for _, t := range procs.Targets(cfg) {
+			if targetRouteService(t) != svc {
+				continue
+			}
+			if r, ok := cfg.AppRules[t.ID]; ok {
+				rules = append(rules, r)
+				hasOwn = true
+			} else {
+				rules = append(rules, cfg.Allow)
+				usesShared = true
+			}
+		}
+		if len(rules) > 0 {
+			return rules, hasOwn && !usesShared
+		}
+		if r, ok := cfg.AppRules[svc]; ok {
+			return []config.Allow{r}, true
+		}
+		if svc == "chatgpt" {
+			if r, ok := cfg.AppRules["codex"]; ok {
+				return []config.Allow{r}, true
+			}
+		}
+	}
+	if !cfg.Allow.IsEmpty() {
+		return []config.Allow{cfg.Allow}, false
+	}
+	// When the shared list is empty because all enabled apps use per-app rules,
+	// evaluate unmapped diagnostic routes against the union of enabled app_rules.
+	var union config.Allow
+	for _, t := range procs.Targets(cfg) {
+		if r, ok := cfg.AppRules[t.ID]; ok {
+			for _, ip := range r.IPs {
+				union.AddIP(ip)
+			}
+			for _, cc := range r.Countries {
+				union.AddCountry(cc)
+			}
+		}
+	}
+	if !union.IsEmpty() {
+		return []config.Allow{union}, false
+	}
+	return []config.Allow{cfg.Allow}, false
+}
+
+// EvalRouteForConfig evaluates one diagnostic or live AI route against cfg (including per-app app_rules).
+func EvalRouteForConfig(cfg *config.Config, service, ip, country, directCountry string, countryOnly bool) (allowed, unverifiedIP bool) {
+	rules, _ := EffectiveRulesForRoute(cfg, service)
+	if len(rules) == 0 {
+		return false, false
+	}
+	if !countryOnly && ip != "" {
+		for _, r := range rules {
+			if !r.Matches(ip, country) {
+				return false, false
+			}
+		}
+		return true, false
+	}
+	anyUnverified := false
+	for _, r := range rules {
+		ok, unv := EvalCountryOnlyRoute(r, country, directCountry)
+		if !ok {
+			return false, false
+		}
+		if unv {
+			anyUnverified = true
+		}
+	}
+	return true, anyUnverified
 }
 
 func groupRouteServices(gr *group) map[string]bool {
@@ -824,13 +915,32 @@ func (g *Guard) allRoutesFailed() bool {
 	return true
 }
 
+func countryOnlyConfirmedIn(routes []RouteResult, a config.Allow, directCountry string) bool {
+	// An exact-IP-only rule (no allowed countries) cannot be confirmed by a CountryOnly probe alone
+	// when the group has zero IP-returning probes of its own.
+	if len(a.IPs) > 0 && len(a.Countries) == 0 {
+		return false
+	}
+	for _, rt := range routes {
+		if rt.Error || !rt.CountryOnly || rt.Country == "" {
+			continue
+		}
+		if ok, _ := EvalCountryOnlyRoute(a, rt.Country, directCountry); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *Guard) groupRouteFailed(gr *group) bool {
-	return groupRouteFailedIn(gr, g.routes)
+	scoped, _ := g.routesForGroup(gr, g.routes)
+	return groupRouteFailedIn(gr, scoped)
 }
 
 func (g *Guard) anyGroupRouteFailedFor(routes []RouteResult) bool {
 	for _, gr := range g.groups {
-		if groupRouteFailedIn(gr, routes) {
+		scoped, _ := g.routesForGroup(gr, routes)
+		if groupRouteFailedIn(gr, scoped) {
 			return true
 		}
 	}
@@ -919,11 +1029,18 @@ func (g *Guard) verdict(gr *group) Reason {
 		// In split-tunnel mode, AI routes are the source of truth; direct traffic may use the home IP.
 		// Each group is evaluated against its own scoped routes so per-app rules (e.g. Claude -> IP A,
 		// Codex -> IP B) never pause each other.
-		if len(g.routes) == 0 || (len(scoped) == 0 && !dedicated) {
+		if len(g.routes) == 0 {
 			if !a.Matches(g.ip, g.country) {
 				return IPNotAllowed
 			}
 			if g.splitAllowedIPCount(a) < g.splitNeed() {
+				return Unconfirmed
+			}
+		} else if len(scoped) == 0 && !dedicated {
+			if allowedIPCountIn(g.routes, a) == 0 {
+				return IPNotAllowed
+			}
+			if allowedIPCountIn(g.routes, a) < g.splitNeed() {
 				return Unconfirmed
 			}
 		} else {
@@ -935,7 +1052,7 @@ func (g *Guard) verdict(gr *group) Reason {
 				}
 				return RouteBypass
 			}
-			if g.allRoutesFailed() || g.groupRouteFailed(gr) {
+			if g.allRoutesFailed() || groupRouteFailedIn(gr, scoped) {
 				return Unconfirmed
 			}
 			if ipRouteTotal > 0 {
@@ -946,6 +1063,8 @@ func (g *Guard) verdict(gr *group) Reason {
 				if allowedCount < need {
 					return Unconfirmed
 				}
+			} else if !countryOnlyConfirmedIn(scoped, a, g.directCountry) {
+				return Unconfirmed
 			}
 		}
 		if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "block" && g.intelBad() {

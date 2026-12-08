@@ -43,7 +43,7 @@ const L = {
     lk_ok: "Всё чисто", lk_warn: "Есть на что посмотреть", lk_bad: "Найдена утечка",
     lk_v4: "Внешний IP", lk_v4_ok: "Все сервисы видят один адрес, и он разрешён.", lk_v4_split: "Сервисы видят разные адреса, часть трафика идёт мимо VPN.",
     lk_v4_notallowed: "Адрес не разрешён: защищаемые программы будут на паузе.", lk_v4_split_mode: "Режим раздельного туннеля и Smart DNS: обычный трафик идёт напрямую, главная проверка в «Карте маршрутов» и «Маршруты ИИ» выше.", lk_v4_none: "Ни один сервис не ответил, нет интернета?",
-    lk_routes: "Маршруты ИИ", lk_routes_ok: "Все ИИ-сервисы видят один разрешённый адрес.", lk_routes_partial: "Ответили не все маршруты ИИ: часть сервисов недоступна.", lk_routes_split: "ИИ-сервисы видят разные адреса: проверьте правила маршрутизации.", lk_routes_bad: "Часть ИИ-запросов идёт мимо разрешённого VPN.", lk_routes_none: "Не удалось проверить маршруты к ИИ-сервисам.",
+    lk_routes: "Маршруты ИИ", lk_routes_ok: "Все ИИ-сервисы видят один разрешённый адрес.", lk_routes_partial: "Ответили не все маршруты ИИ: часть сервисов недоступна.", lk_routes_split: "ИИ-сервисы видят разные адреса: проверьте правила маршрутизации.", lk_routes_unverified: "Точный IP скрыт сервисом: подтверждена только страна выхода.", lk_routes_bad: "Часть ИИ-запросов идёт мимо разрешённого VPN.", lk_routes_none: "Не удалось проверить маршруты к ИИ-сервисам.",
     rm_title: "Карта маршрутов (Прямой vs Зарубежный)",
     rm_split_ok: "Разделение / Smart DNS работает",
     rm_split_unverified: "Маршруты активны (IP скрыт: {n})",
@@ -114,6 +114,7 @@ const L = {
     others: "Другие сервисы видят", running: "запущено", not_running: "не запущено", frozen: "пауза", blocked: "закрыто", app_err: "ошибка паузы", ok: "работает",
     own_rules: "Свои правила", shared_rules: "Общие правила", make_own_rules: "Свои правила…",
     rule_hint: "Где можно работать именно этому приложению. Остальные программы используют общие правила.",
+    rule_hint_antigravity: "Для Antigravity Google сообщает только страну (X-Country): в раздельном режиме правило по точному IP подтвердить нельзя, укажите страну.",
     rule_quick_country: "+ Текущая страна:", rule_quick_ip: "+ Текущий IP ({ip})",
     remove_rule: "Вернуть общие правила", browsers: "Браузеры", browsers_hint: "Для ИИ в браузере. Удобнее поставить расширение SATOR Gate для Chrome, чтобы ставились на паузу только вкладки ИИ, а не весь браузер.", browsers_safari: " Safari защитить нельзя: его вкладки работают в общих системных процессах macOS.",
     custom: "Свои приложения", add_custom: "Добавить", custom_name: "Название", custom_match: "Имя файла или часть пути, через запятую",
@@ -219,7 +220,7 @@ const L = {
     lk_ok: "All clean", lk_warn: "Worth a look", lk_bad: "A leak found",
     lk_v4: "Public IP", lk_v4_ok: "All services see one address, and it is allowed.", lk_v4_split: "Services see different addresses, some traffic bypasses the VPN.",
     lk_v4_notallowed: "The address isn't allowed: protected apps will be paused.", lk_v4_split_mode: "Split-tunnel / Smart DNS mode: regular traffic goes direct; the primary check is the Route Map and AI Routes above.", lk_v4_none: "No service answered, no internet?",
-    lk_routes: "AI Routes", lk_routes_ok: "All AI services see the same allowed address.", lk_routes_partial: "Not all AI routes responded: some services could not be verified.", lk_routes_split: "AI services see different addresses: check your split-tunnel routing rules.", lk_routes_bad: "Some AI traffic bypasses the allowed VPN.", lk_routes_none: "Could not reach AI route probes.",
+    lk_routes: "AI Routes", lk_routes_ok: "All AI services see the same allowed address.", lk_routes_partial: "Not all AI routes responded: some services could not be verified.", lk_routes_split: "AI services see different addresses: check your split-tunnel routing rules.", lk_routes_unverified: "Exact IP is hidden by the service: only the exit country could be verified.", lk_routes_bad: "Some AI traffic bypasses the allowed VPN.", lk_routes_none: "Could not reach AI route probes.",
     rm_title: "Route Map (Direct vs AI Exit)",
     rm_split_ok: "Split tunnel / Smart DNS active",
     rm_split_unverified: "Routes active (IP hidden: {n})",
@@ -290,6 +291,7 @@ const L = {
     others: "Other services see", running: "running", not_running: "not running", frozen: "paused", blocked: "closed", app_err: "pause error", ok: "running",
     own_rules: "Own rules", shared_rules: "Shared rules", make_own_rules: "Own rules…",
     rule_hint: "Where this specific app may run. Other apps continue using the shared rules.",
+    rule_hint_antigravity: "Google only reports the exit country (X-Country) for Antigravity: in split-tunnel mode an exact-IP rule cannot be confirmed; specify a country.",
     rule_quick_country: "+ Current country:", rule_quick_ip: "+ Current IP ({ip})",
     remove_rule: "Use shared rules", browsers: "Browsers", browsers_hint: "For AI on the web. Install the SATOR Gate Chrome extension so only AI tabs pause instead of the whole browser.", browsers_safari: " Safari can't be protected: its tabs run in shared macOS system processes.",
     custom: "Your apps", add_custom: "Add", custom_name: "Name", custom_match: "File name or part of the path, comma-separated",
@@ -754,10 +756,9 @@ function overview() {
     const okRts = rts.filter(routeOK);
     const failedNames = rts.filter((r) => !routeOK(r)).map((r) => routeLabel(r.service));
     const ips = [...new Set(okRts.filter((r) => r.ip).map((r) => r.ip))];
-    const routeAllowed = (r) => r.ip
-      ? ipAllowedInState(r.ip, r.country)
-      : evalCountryOnlyInState(r.country, S.splitMode ? (S.directCountry?.code || "") : "").allowed;
-    const unallowedRts = S.network ? [] : okRts.filter((r) => !routeAllowed(r));
+    const evalRt = (r) => evalRouteInState(r.service, r.ip, r.country, S.splitMode ? (S.directCountry?.code || "") : "", !!r.countryOnly);
+    const unallowedRts = S.network ? [] : okRts.filter((r) => !evalRt(r).allowed);
+    const unverifiedRts = S.network ? [] : okRts.filter((r) => evalRt(r).unverifiedIp);
     if (S.reason === "route" || unallowedRts.length || (!S.splitMode && ips.length > 1)) {
       const diffRts = okRts.filter((r) => (r.ip && S.ip && r.ip !== S.ip) || (!r.ip && r.country && S.country?.code && r.country !== S.country.code));
       const badRts = unallowedRts.length ? unallowedRts : diffRts;
@@ -771,6 +772,12 @@ function overview() {
     } else if (okRts.length < rts.length) {
       if (okRts.length === 0) cps.push(cp("frozen", t("cp_routes"), t("lk_noans")));
       else cps.push(cp("frozen", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), esc(`${t("cp_rt_silent")}: ${failedNames.join(", ")}`)));
+    } else if ((!S.paused && S.status !== "ok" && S.reason === "unconfirmed") || unverifiedRts.length) {
+      const ccs = [...new Set(okRts.map((r) => r.country).filter(Boolean))];
+      const sub = unverifiedRts.length
+        ? esc(t("rm_country_hidden").replace("{cc}", unverifiedRts[0].country || "?"))
+        : (ccs.length ? esc(ccs.join(", ")) : "");
+      cps.push(cp("frozen", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), sub));
     } else {
       const ccs = [...new Set(okRts.map((r) => r.country).filter(Boolean))];
       const exitKind = ips.length > 1 ? t("cp_rt_split") : t("cp_rt_single");
@@ -822,9 +829,10 @@ function ruleEditor(app) {
   if (!S.offline && S.ip && !ruleIPs.includes(S.ip.trim().toLowerCase())) {
     quick.push(`<button class="btn small" data-op="add_ip" data-app="${esc(app.id)}" data-value="${esc(S.ip)}">${esc(t("rule_quick_ip").replace("{ip}", maskIP(S.ip)))}</button>`);
   }
+  const isAG = app.id === "antigravity" || app.id === "gemini";
   return `<div class="rule">
     <div class="rule-top">
-      <div class="hint" style="margin:0">${t("rule_hint")}</div>
+      <div class="hint" style="margin:0">${t("rule_hint")}${isAG ? ` ${t("rule_hint_antigravity")}` : ""}</div>
       ${app.rule ? `<button class="btn small" data-op="remove_rule" data-app="${esc(app.id)}">${t("remove_rule")}</button>` : ""}
     </div>
     ${quick.length ? `<div class="rule-quick">${quick.join("")}</div>` : ""}
@@ -1298,6 +1306,7 @@ function leakFindings(r) {
     const firstWithIP = rts.find((a) => a.ip) || rts[0];
     if (!rts.length) out.push(["warn", t("lk_routes"), t("lk_routes_none")]);
     else if (rts.some((a) => !a.allowed)) out.push(["bad", t("lk_routes"), `${addr(rts.find((a) => !a.allowed))}. ${t("lk_routes_bad")}`]);
+    else if (rts.some((a) => a.unverifiedIp)) out.push(["warn", t("lk_routes"), `${addr(rts.find((a) => a.unverifiedIp))}. ${t("lk_routes_unverified")}`]);
     else if (rips.length > 1) out.push([r.splitMode ? "info" : "warn", t("lk_routes"), `${t("lk_routes_split")} ${rips.map((ip) => addr(rts.find((a) => a.ip === ip))).join(", ")}`]);
     else if (rts.length < r.routes.length) out.push(["warn", t("lk_routes"), `${addr(firstWithIP)}. ${t("lk_routes_partial")} (${rts.length}/${r.routes.length})`]);
     else out.push(["ok", t("lk_routes"), `${addr(firstWithIP)}. ${t("lk_routes_ok")}`]);
@@ -1356,22 +1365,97 @@ function leakFindings(r) {
   return out;
 }
 
-function ipAllowedInState(ip, cc) {
+function normalizeRouteSvcInState(s) {
+  const clean = String(s || "").trim().replace(/^AI:\s*/i, "").toLowerCase();
+  if (clean === "claude") return "claude";
+  if (clean === "chatgpt" || clean === "codex") return "chatgpt";
+  if (clean === "cursor") return "cursor";
+  if (clean === "antigravity" || clean === "gemini") return "antigravity";
+  if (clean === "perplexity") return "perplexity";
+  if (clean === "kimi" || clean === "kimi code") return "kimi";
+  if (clean === "grok") return "grok";
+  return "";
+}
+
+function ruleIsEmpty(r) {
+  return !(r && ((r.ips && r.ips.length > 0) || (r.countries && r.countries.length > 0)));
+}
+
+function ruleMatchesIP(rule, ip, cc) {
   if (S.network) return true;
-  if (cc && (S.allow?.countries || []).some((c) => c.code === cc)) return true;
-  if (ip && (S.allow?.ips || []).some((e) => ipMatchesEntry(ip, e))) return true;
+  if (!rule) return false;
+  if (cc && (rule.countries || []).some((c) => c.code === cc)) return true;
+  if (ip && (rule.ips || []).some((e) => ipMatchesEntry(ip, e))) return true;
   return false;
 }
 
-function evalCountryOnlyInState(cc, directCC) {
+function evalCountryOnlyForRule(rule, cc, directCC) {
   const code = String(cc || "").toUpperCase();
   if (!code) return { allowed: false, unverifiedIp: false };
-  const explicit = !!S.network || (S.allow?.countries || []).some((c) => c.code === code);
-  if (explicit) return { allowed: true, unverifiedIp: false };
+  if (S.network) return { allowed: true, unverifiedIp: false };
+  if (ruleIsEmpty(rule)) return { allowed: false, unverifiedIp: false };
+  if ((rule.countries || []).some((c) => c.code === code)) return { allowed: true, unverifiedIp: false };
   if ((directCC && code === String(directCC).toUpperCase()) || GEO_BLOCKED_AI_CCS.has(code)) {
     return { allowed: false, unverifiedIp: false };
   }
   return { allowed: true, unverifiedIp: true };
+}
+
+function effectiveRulesForRouteInState(service) {
+  const svc = normalizeRouteSvcInState(service);
+  const appsList = S.apps || [];
+  if (svc) {
+    const matchedRules = [];
+    for (const a of appsList) {
+      if (!a.enabled) continue;
+      const appSvc = normalizeRouteSvcInState(a.id) || normalizeRouteSvcInState(a.name);
+      if (appSvc !== svc) continue;
+      matchedRules.push(a.rule != null ? a.rule : (S.allow || { ips: [], countries: [] }));
+    }
+    if (matchedRules.length > 0) return matchedRules;
+    const directApp = appsList.find((a) => a.rule != null && ((normalizeRouteSvcInState(a.id) || normalizeRouteSvcInState(a.name)) === svc));
+    if (directApp) return [directApp.rule];
+  }
+  if (!ruleIsEmpty(S.allow)) return [S.allow];
+  const unionIPs = [];
+  const unionCCs = [];
+  const seenCC = new Set();
+  for (const a of appsList) {
+    if (!a.enabled || a.rule == null) continue;
+    for (const ip of (a.rule.ips || [])) if (!unionIPs.includes(ip)) unionIPs.push(ip);
+    for (const c of (a.rule.countries || [])) {
+      if (c && c.code && !seenCC.has(c.code)) {
+        seenCC.add(c.code);
+        unionCCs.push(c);
+      }
+    }
+  }
+  if (unionIPs.length || unionCCs.length) return [{ ips: unionIPs, countries: unionCCs }];
+  return [S.allow || { ips: [], countries: [] }];
+}
+
+function evalRouteInState(service, ip, cc, directCC, countryOnly) {
+  if (S.network) return { allowed: true, unverifiedIp: false };
+  const rules = effectiveRulesForRouteInState(service);
+  if (!rules.length) return { allowed: false, unverifiedIp: false };
+  if (!countryOnly && ip) {
+    return { allowed: rules.every((r) => ruleMatchesIP(r, ip, cc)), unverifiedIp: false };
+  }
+  let anyUnverified = false;
+  for (const r of rules) {
+    const ev = evalCountryOnlyForRule(r, cc, directCC);
+    if (!ev.allowed) return { allowed: false, unverifiedIp: false };
+    if (ev.unverifiedIp) anyUnverified = true;
+  }
+  return { allowed: true, unverifiedIp: anyUnverified };
+}
+
+function ipAllowedInState(ip, cc) {
+  return ruleMatchesIP(S.allow, ip, cc);
+}
+
+function evalCountryOnlyInState(cc, directCC) {
+  return evalCountryOnlyForRule(S.allow, cc, directCC);
 }
 
 function routeMapCard(report) {
@@ -1402,13 +1486,9 @@ function routeMapCard(report) {
       let allowed = false;
       let unverifiedIp = false;
       if (ok) {
-        if (rt.ip) {
-          allowed = ipAllowedInState(rt.ip, rt.country);
-        } else {
-          const ev = evalCountryOnlyInState(rt.country, S.splitMode ? directCC : "");
-          allowed = ev.allowed;
-          unverifiedIp = ev.unverifiedIp;
-        }
+        const ev = evalRouteInState(rt.service, rt.ip, rt.country, S.splitMode ? directCC : "", !!rt.countryOnly);
+        allowed = ev.allowed;
+        unverifiedIp = ev.unverifiedIp;
       }
       return {
         service: rt.service,

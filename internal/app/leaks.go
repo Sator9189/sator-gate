@@ -106,15 +106,8 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 				CountryOnly: rt.CountryOnly,
 				Error:       rt.Error || !hasVal,
 			}
-			if !l.Error {
-				if l.Country == "" && l.IP != "" {
-					l.Country = d.country(ctx, l.IP, timeout)
-				}
-				if l.IP != "" {
-					l.Allowed = cfg.Allow.Matches(l.IP, l.Country)
-				} else {
-					l.Allowed = cfg.Allow.MatchesCountry(l.Country)
-				}
+			if !l.Error && l.Country == "" && l.IP != "" {
+				l.Country = d.country(ctx, l.IP, timeout)
 			}
 			routes = append(routes, l)
 		}
@@ -176,10 +169,10 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 	}
 	for i := range r.Routes {
 		rt := &r.Routes[i]
-		if rt.Error || !rt.CountryOnly || rt.Country == "" {
+		if rt.Error {
 			continue
 		}
-		rt.Allowed, rt.UnverifiedIP = guard.EvalCountryOnlyRoute(cfg.Allow, rt.Country, homeCC)
+		rt.Allowed, rt.UnverifiedIP = guard.EvalRouteForConfig(cfg, rt.Service, rt.IP, rt.Country, homeCC, rt.CountryOnly)
 	}
 
 	if cfg.IPIntelCheck {

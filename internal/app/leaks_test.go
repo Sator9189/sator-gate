@@ -182,4 +182,52 @@ func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	if !repReg.Routes[3].Allowed || !repReg.Routes[3].UnverifiedIP {
 		t.Fatalf("expected regular VPN mode CheckLeaks to match Guard on FR CountryOnly (Allowed=true, UnverifiedIP=true), got %+v", repReg.Routes[3])
 	}
+
+	// Codex 1.4a & 1.4b: Per-app app_rules with distinct IPs (Claude -> A, Codex -> B, Antigravity -> exact IP C)
+	// and an EMPTY shared Allow list: CheckLeaks must evaluate Claude against A, ChatGPT against B,
+	// and reflect unverified IP on Antigravity instead of comparing everything against empty cfg.Allow.
+	cfgPerApp := config.Default()
+	cfgPerApp.SplitMode = true
+	cfgPerApp.IPIntelCheck = false
+	cfgPerApp.Apps = []string{"claude", "codex", "antigravity"}
+	cfgPerApp.Allow = config.Allow{}
+	cfgPerApp.AppRules = map[string]config.Allow{
+		"claude":      {IPs: []string{"64.137.54.87"}},
+		"codex":       {IPs: []string{"64.49.12.139"}},
+		"antigravity": {IPs: []string{"185.10.10.10"}},
+	}
+	repPerApp := checkLeaksWith(context.Background(), cfgPerApp, leakDeps{
+		systemProxy: func() *url.URL { return nil },
+		eachService: func(_ context.Context, services []string, _ time.Duration, _, _ bool) []netwatch.Answer {
+			return []netwatch.Answer{{Service: services[0], IP: "95.165.12.44"}}
+		},
+		checkRoutes: func(_ context.Context, targets []netwatch.RouteTarget, _ time.Duration) []netwatch.RouteCheck {
+			out := make([]netwatch.RouteCheck, len(targets))
+			for i, tgt := range targets {
+				switch tgt.Service {
+				case "Claude":
+					out[i] = netwatch.RouteCheck{Service: "Claude", IP: "64.137.54.87", Country: "NL"}
+				case "ChatGPT":
+					out[i] = netwatch.RouteCheck{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"}
+				case "Antigravity":
+					out[i] = netwatch.RouteCheck{Service: "Antigravity", Country: "DE", CountryOnly: true}
+				default:
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, IP: "64.137.54.87", Country: "NL"}
+				}
+			}
+			return out
+		},
+		dnsResolver: func(context.Context) string { return "77.88.8.8" },
+		country:     func(_ context.Context, _ string, _ time.Duration) string { return "RU" },
+		lookupIntel: func(_ context.Context, _ string, _ time.Duration) netwatch.IPIntel { return netwatch.IPIntel{} },
+	})
+	if !repPerApp.Routes[0].Allowed || repPerApp.Routes[0].UnverifiedIP {
+		t.Fatalf("expected Claude allowed via app_rules[claude], got %+v", repPerApp.Routes[0])
+	}
+	if !repPerApp.Routes[1].Allowed || repPerApp.Routes[1].UnverifiedIP {
+		t.Fatalf("expected ChatGPT allowed via app_rules[codex], got %+v", repPerApp.Routes[1])
+	}
+	if !repPerApp.Routes[3].Allowed || !repPerApp.Routes[3].UnverifiedIP {
+		t.Fatalf("expected Antigravity under exact-IP app_rule to have UnverifiedIP=true, got %+v", repPerApp.Routes[3])
+	}
 }
