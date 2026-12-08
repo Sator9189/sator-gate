@@ -93,6 +93,9 @@ func validateClientIPOrCIDR(raw string) (string, error) {
 		if err != nil || pfx.Bits() < 16 || !isPublicIPv4(pfx.Masked().Addr()) {
 			return "", errors.New("некорректная подсеть домашнего IP: нужен внешний публичный IPv4 и маска от /16 до /32")
 		}
+		if pfx.Bits() == 32 {
+			return pfx.Addr().String(), nil
+		}
 		return pfx.Masked().String(), nil
 	}
 	addr, err := netip.ParseAddr(s)
@@ -296,6 +299,19 @@ if (( 10#$O1 == 0 || 10#$O1 == 10 || 10#$O1 == 127 || 10#$O1 >= 224 )) \
   exit 1
 fi
 
+# Canonicalize ALLOWED_IP the exact same way UFW does (/32 -> bare IPv4; /16..31 -> masked network CIDR).
+if [[ "$ALLOWED_IP" == */* ]]; then
+  PFX_LEN="${ALLOWED_IP#*/}"
+  if (( 10#$PFX_LEN == 32 )); then
+    ALLOWED_IP="$BASE_IP"
+  else
+    RAW_INT=$(( ( (10#$O1 << 24) | (10#$O2 << 16) | (10#$O3 << 8) | 10#$O4 ) & 0xFFFFFFFF ))
+    NET_MASK=$(( (0xFFFFFFFF << (32 - 10#$PFX_LEN)) & 0xFFFFFFFF ))
+    NET_INT=$(( RAW_INT & NET_MASK ))
+    ALLOWED_IP="$(( (NET_INT >> 24) & 255 )).$(( (NET_INT >> 16) & 255 )).$(( (NET_INT >> 8) & 255 )).$(( NET_INT & 255 ))/${PFX_LEN}"
+  fi
+fi
+
 if [[ "${SATOR_SKIP_ROOT_CHECK:-0}" != "1" ]] && (( EUID != 0 )); then
   echo "Error: setup-firewall.sh must be run as root (for example: sudo bash setup-firewall.sh $ALLOWED_IP)." >&2
   exit 1
@@ -434,11 +450,10 @@ add_ssh_client_ip() {
   local raw="${1:-}"
   raw="${raw#[}"
   raw="${raw%%]}"
-  raw="${raw#[Ff][Ff][Ff][Ff]:}"
+  raw="${raw%%%%\\%%*}"
   if [[ "$raw" =~ ^::[Ff][Ff][Ff][Ff]:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     raw="${BASH_REMATCH[1]}"
   fi
-  raw="${raw%%%%\\%%*}"
   if [[ -z "$raw" || "$raw" == "0.0.0.0" || "$raw" == "::" || "$raw" == "::1" || "$raw" =~ ^127\. ]]; then
     return 0
   fi
@@ -644,27 +659,26 @@ find_non_owner_kit_ufw_rules() {
       }
       return 0
     }
-    /(ALLOW|LIMIT)/ && !/(ALLOW|LIMIT)[[:space:]]+OUT/ {
+    /(ALLOW|LIMIT|DENY|REJECT)/ && !/(ALLOW|LIMIT|DENY|REJECT)[[:space:]]+OUT/ {
       if (ignore_tag == "1" && /#[[:space:]]*sator-smart-dns/) next
       raw = $0
       line = $0
       sub(/#.*$/, "", line)
+      act = ""
       act_pos = 0
-      act_len = 5
-      p_allow = index(line, "ALLOW")
-      p_limit = index(line, "LIMIT")
-      if (p_allow > 0 && (p_limit == 0 || p_allow < p_limit)) {
-        act_pos = p_allow
-      } else if (p_limit > 0) {
-        act_pos = p_limit
-      }
+      act_len = 0
+      for (cand in acts) delete acts[cand]
+      p1 = index(line, "ALLOW");  if (p1 > 0 && (act_pos == 0 || p1 < act_pos)) { act_pos = p1; act_len = 5; act = "ALLOW" }
+      p2 = index(line, "LIMIT");  if (p2 > 0 && (act_pos == 0 || p2 < act_pos)) { act_pos = p2; act_len = 5; act = "LIMIT" }
+      p3 = index(line, "DENY");   if (p3 > 0 && (act_pos == 0 || p3 < act_pos)) { act_pos = p3; act_len = 4; act = "DENY" }
+      p4 = index(line, "REJECT"); if (p4 > 0 && (act_pos == 0 || p4 < act_pos)) { act_pos = p4; act_len = 6; act = "REJECT" }
       if (act_pos == 0) next
       target = substr(line, 1, act_pos - 1)
       if (!target_hits_kit(target)) next
       rest = substr(line, act_pos + act_len)
       sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
-      if (owner_ip != "" && rest == owner_ip && target !~ /\(v6\)/) next
+      if ((act == "ALLOW" || act == "LIMIT") && owner_ip != "" && rest == owner_ip && target !~ /\(v6\)/ && target !~ /(^|[[:space:]])on[[:space:]]+/) next
       print "  [status] " raw
     }
   ' <<< "$status_txt"
@@ -697,8 +711,9 @@ find_non_owner_kit_ufw_rules() {
       if (ignore_tag == "1" && /sator-smart-dns/) next
       raw = $0
       line = tolower(strip_added_comments($0))
-      if (line !~ /ufw[[:space:]]+(route[[:space:]]+)?(allow|limit)([[:space:]]|$)/) next
-      if (line ~ /ufw[[:space:]]+(allow|limit)[[:space:]]+out([[:space:]]|$)/) next
+      if (line !~ /ufw[[:space:]]+(route[[:space:]]+)?(allow|limit|deny|reject)([[:space:]]|$)/) next
+      if (line ~ /ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+out([[:space:]]|$)/) next
+      is_deny = (line ~ /ufw[[:space:]]+(route[[:space:]]+)?(deny|reject)([[:space:]]|$)/)
       clean_line = line
       gsub(/["\x27]/, "", clean_line)
       n = split(clean_line, toks, /[[:space:]]+/)
@@ -706,7 +721,7 @@ find_non_owner_kit_ufw_rules() {
       has_port_kw = 0
       has_app_kw = 0
       has_from_or_to = 0
-      has_in_on = (clean_line ~ /(allow|limit)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
+      has_in_on = (clean_line ~ /(allow|limit|deny|reject)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
       matched = 0
       for (i = 1; i <= n; i++) {
         if (toks[i] == "from" && i < n) {
@@ -736,7 +751,7 @@ find_non_owner_kit_ufw_rules() {
       }
       all_ports_rule = ((has_from_or_to || has_in_on) && !has_port_kw && !has_app_kw)
       if (!matched && !all_ports_rule) next
-      if (owner_ip != "" && src_tok == tolower(owner_ip) && !all_ports_rule && !has_in_on) next
+      if (!is_deny && owner_ip != "" && src_tok == tolower(owner_ip) && !all_ports_rule && !has_in_on) next
       print "  [added]  " raw
     }
   ' <<< "$added_txt"
@@ -814,17 +829,17 @@ extract_ssh_rule_sources() {
         }
         return 0
       }
-      /(ALLOW|LIMIT)/ && !/(ALLOW|LIMIT)[[:space:]]+OUT/ {
+      /(ALLOW|LIMIT|DENY|REJECT)/ && !/(ALLOW|LIMIT|DENY|REJECT)[[:space:]]+OUT/ {
         line = $0
         sub(/#.*$/, "", line)
-        act_pos = 0
-        p_allow = index(line, "ALLOW")
-        p_limit = index(line, "LIMIT")
-        if (p_allow > 0 && (p_limit == 0 || p_allow < p_limit)) act_pos = p_allow
-        else if (p_limit > 0) act_pos = p_limit
+        act_pos = 0; act_len = 0; kind = "ALLOW"
+        p1 = index(line, "ALLOW");  if (p1 > 0 && (act_pos == 0 || p1 < act_pos)) { act_pos = p1; act_len = 5; kind = "ALLOW" }
+        p2 = index(line, "LIMIT");  if (p2 > 0 && (act_pos == 0 || p2 < act_pos)) { act_pos = p2; act_len = 5; kind = "ALLOW" }
+        p3 = index(line, "DENY");   if (p3 > 0 && (act_pos == 0 || p3 < act_pos)) { act_pos = p3; act_len = 4; kind = "DENY" }
+        p4 = index(line, "REJECT"); if (p4 > 0 && (act_pos == 0 || p4 < act_pos)) { act_pos = p4; act_len = 6; kind = "DENY" }
         if (act_pos == 0) next
         target = tolower(substr(line, 1, act_pos - 1))
-        rest = substr(line, act_pos + 5)
+        rest = substr(line, act_pos + act_len)
         sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
         is_v6 = (target ~ /\(v6\)/ || rest ~ /\(v6\)/)
@@ -840,10 +855,12 @@ extract_ssh_rule_sources() {
         if (has_iface) {
           print "UNPARSEABLE:" $0
         } else if (rest ~ /^(Anywhere|Anywhere[[:space:]]+\(v6\)|0\.0\.0\.0\/0|::\/0|any)$/) {
-          if (is_v6 || rest == "::/0") print "ANY_V6"
-          else print "ANY_V4"
-        } else if (rest ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
-          print rest
+          if (is_v6 || rest == "::/0") print kind ":ANY_V6"
+          else print kind ":ANY_V4"
+        } else if (!is_v6 && rest ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
+          print kind ":" rest
+        } else if (is_v6 || rest ~ /:/) {
+          print "UNPARSEABLE_V6:" rest
         } else {
           print "UNPARSEABLE:" $0
         }
@@ -876,12 +893,13 @@ extract_ssh_rule_sources() {
       /^[[:space:]]*ufw[[:space:]]+/ {
         raw = $0
         line = tolower(strip_added_comments($0))
-        if (line !~ /ufw[[:space:]]+(allow|limit)([[:space:]]|$)/) next
-        if (line ~ /ufw[[:space:]]+(allow|limit)[[:space:]]+out([[:space:]]|$)/) next
+        if (line !~ /ufw[[:space:]]+(allow|limit|deny|reject)([[:space:]]|$)/) next
+        if (line ~ /ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+out([[:space:]]|$)/) next
         if (line ~ /(^|[[:space:]])proto[[:space:]]+udp([[:space:]]|$)/) next
+        kind = (line ~ /ufw[[:space:]]+(deny|reject)([[:space:]]|$)/) ? "DENY" : "ALLOW"
         clean_line = line
         gsub(/["\x27]/, "", clean_line)
-        has_iface = (clean_line ~ /(allow|limit)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
+        has_iface = (clean_line ~ /(allow|limit|deny|reject)[[:space:]]+in[[:space:]]+on[[:space:]]+/)
         has_port_kw = (clean_line ~ /(^|[[:space:]])port[[:space:]]+/)
         has_app_kw = (clean_line ~ /(^|[[:space:]])app[[:space:]]+/)
         has_from_or_to = (clean_line ~ /(^|[[:space:]])(from|to)[[:space:]]+/)
@@ -903,13 +921,15 @@ extract_ssh_rule_sources() {
         if (has_iface) {
           print "UNPARSEABLE:" raw
         } else if (src == "ANY" || src == "any" || src == "anywhere") {
-          print "ANY"
+          print kind ":ANY"
         } else if (src == "0.0.0.0/0") {
-          print "ANY_V4"
+          print kind ":ANY_V4"
         } else if (src == "::/0") {
-          print "ANY_V6"
+          print kind ":ANY_V6"
         } else if (src ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
-          print src
+          print kind ":" src
+        } else if (src ~ /:/) {
+          print "UNPARSEABLE_V6:" src
         } else {
           print "UNPARSEABLE:" raw
         }
@@ -944,37 +964,69 @@ for port in "${SSH_PORTS[@]}"; do
     continue
   fi
 
-  HAS_UNPARSEABLE=0
-  HAS_ANY_V4=0
-  while IFS= read -r s; do
-    [[ -z "$s" ]] && continue
-    if [[ "$s" == UNPARSEABLE:* ]]; then
-      HAS_UNPARSEABLE=1
-    elif [[ "$s" == "ANY" || "$s" == "ANY_V4" ]]; then
-      HAS_ANY_V4=1
-    fi
-  done <<< "$RULE_SRCS"
-
   if (( ${#SSH_CLIENT_IPS[@]} > 0 )); then
     for cip in "${SSH_CLIENT_IPS[@]}"; do
-      COVERED=0
-      while IFS= read -r s; do
-        [[ -z "$s" || "$s" == UNPARSEABLE:* ]] && continue
-        if client_ip_matches_rule_src "$cip" "$s"; then
-          COVERED=1
+      DECISION="NONE"
+      while IFS= read -r entry; do
+        [[ -z "$entry" ]] && continue
+        if [[ "$entry" == UNPARSEABLE:* ]]; then
+          DECISION="AMBIGUOUS"
+          break
+        fi
+        if [[ "$entry" == UNPARSEABLE_V6:* ]]; then
+          if [[ "$cip" == *:* ]]; then
+            r_v6="${entry#UNPARSEABLE_V6:}"
+            if [[ "$r_v6" != */* ]] && client_ip_matches_rule_src "$cip" "$r_v6"; then
+              DECISION="ALLOW"
+            else
+              DECISION="AMBIGUOUS"
+            fi
+            break
+          fi
+          continue
+        fi
+        r_kind="${entry%%%%:*}"
+        r_src="${entry#*:}"
+        if client_ip_matches_rule_src "$cip" "$r_src"; then
+          DECISION="$r_kind"
           break
         fi
       done <<< "$RULE_SRCS"
-      if (( COVERED == 0 )); then
-        echo "Error: existing UFW rule(s) for SSH port ${port}/tcp restrict access and do NOT cover your current SSH client IP (${cip})." >&2
+      if [[ "$DECISION" != "ALLOW" ]]; then
+        echo "Error: existing UFW rule(s) for SSH port ${port}/tcp do NOT allow your current SSH client IP (${cip}) (decision=${DECISION})." >&2
         echo "Refusing to enable or modify UFW to prevent locking you out of SSH. Update your UFW SSH rule for ${cip} first." >&2
         exit 1
       fi
     done
-    echo "Preserving existing UFW ALLOW/LIMIT rule for SSH port ${port}/tcp (verified for current SSH client: ${SSH_CLIENT_IPS[*]})."
+    echo "Preserving existing UFW ALLOW/LIMIT rule for SSH port ${port}/tcp (verified first-match-wins for SSH client: ${SSH_CLIENT_IPS[*]})."
   else
-    if (( HAS_UNPARSEABLE == 1 )); then
-      echo "Error: existing UFW rule for SSH port ${port}/tcp could not be verified safely:" >&2
+    HAS_BAD_BEFORE_ALLOW=0
+    HAS_ANY_V4=0
+    HAS_ALLOW_V4=0
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      if [[ "$entry" == UNPARSEABLE:* || "$entry" == DENY:* ]]; then
+        HAS_BAD_BEFORE_ALLOW=1
+        break
+      fi
+      if [[ "$entry" == UNPARSEABLE_V6:* ]]; then
+        continue
+      fi
+      r_kind="${entry%%%%:*}"
+      r_src="${entry#*:}"
+      if [[ "$r_kind" == "ALLOW" ]]; then
+        if [[ "$r_src" == "ANY" || "$r_src" == "ANY_V4" ]]; then
+          HAS_ANY_V4=1
+          HAS_ALLOW_V4=1
+          break
+        elif [[ "$r_src" != "ANY_V6" ]]; then
+          HAS_ALLOW_V4=1
+        fi
+      fi
+    done <<< "$RULE_SRCS"
+
+    if (( HAS_BAD_BEFORE_ALLOW == 1 || HAS_ALLOW_V4 == 0 )); then
+      echo "Error: existing UFW rule(s) for SSH port ${port}/tcp contain a DENY/REJECT or unverified rule:" >&2
       echo "$RULE_SRCS" >&2
       echo "Refusing to modify UFW without knowing your current SSH client IP. Re-run with SSH_CLIENT_IP=<your_ip> or adjust UFW manually." >&2
       exit 1
@@ -998,8 +1050,10 @@ fi
 # Delete old sator-smart-dns rules from 'ufw show added' (works even when UFW is Status: inactive!).
 while IFS= read -r del_spec; do
   [[ -z "$del_spec" ]] && continue
-  # shellcheck disable=SC2086
-  ufw --force delete $del_spec >/dev/null
+  read -r -a del_args <<< "$del_spec"
+  if (( ${#del_args[@]} > 0 )); then
+    ufw --force delete "${del_args[@]}" >/dev/null
+  fi
 done < <(awk '
   /^[[:space:]]*ufw[[:space:]]+/ && /sator-smart-dns/ {
     line = $0
@@ -1083,15 +1137,12 @@ for req_port in "53/udp" "53/tcp" "80/tcp" "443/tcp"; do
       pos = index(line, "ALLOW")
       if (pos == 0) next
       target = substr(line, 1, pos - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", target)
+      if (target != p) next
       rest = substr(line, pos + 5)
-      n1 = split(target, t1, /[[:space:]]+/)
-      port_ok = 0
-      for (i = 1; i <= n1; i++) if (t1[i] == p) port_ok = 1
-      if (!port_ok) next
-      n2 = split(rest, t2, /[[:space:]]+/)
-      for (j = 1; j <= n2; j++) {
-        if (t2[j] == ip) { ok = 1; exit }
-      }
+      sub(/^[[:space:]]+IN[[:space:]]+/, " ", rest)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+      if (rest == ip) { ok = 1; exit }
     }
     END { exit(ok ? 0 : 1) }
   ' <<< "$FINAL_UFW"; then

@@ -501,9 +501,22 @@ func groupRouteServices(gr *group) map[string]bool {
 	return out
 }
 
+func groupIsPureAntigravity(gr *group) bool {
+	if len(gr.tgts) == 0 {
+		return false
+	}
+	for _, t := range gr.tgts {
+		if targetRouteService(t) != "antigravity" {
+			return false
+		}
+	}
+	return true
+}
+
 // routesForGroup scopes route results to a specific rule group:
-//   - For a per-app group (gr.key != "") whose app maps to a probed AI route present in routes,
-//     only that app's own route(s) are returned with dedicated=true.
+//   - For a per-app group (gr.key != "") whose app maps to a probed AI route present in routes
+//     (or when Antigravity is the sole protected app in the group), only that app's own route(s)
+//     are returned with dedicated=true.
 //   - For the shared group (gr.key == ""), routes exclusively owned by per-app groups (and not
 //     shared with any app in the shared group) are excluded so another app's custom exit never
 //     triggers a false pause on the shared group.
@@ -511,7 +524,7 @@ func (g *Guard) routesForGroup(gr *group, routes []RouteResult) (scoped []RouteR
 	if len(routes) == 0 {
 		return nil, false
 	}
-	if gr.key != "" {
+	if gr.key != "" || groupIsPureAntigravity(gr) {
 		svcs := groupRouteServices(gr)
 		if len(svcs) > 0 {
 			var own []RouteResult
@@ -769,6 +782,8 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 			n := countIPRoutes(r.Routes)
 			if n > 0 {
 				need = min(max(1, g.cfg.MinAgree), n)
+			} else if len(r.Routes) > 0 {
+				need = 0
 			} else {
 				need = max(1, g.cfg.MinAgree)
 			}
@@ -793,7 +808,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	g.routes = append([]RouteResult(nil), r.Routes...)
 	g.intel = r.Intel
 
-	if !g.cfg.AllowInitialized && g.cfg.Allow.IsEmpty() && !g.d.ConfigReadOnly && g.canAutoAllow(r) {
+	if !g.cfg.AllowInitialized && g.cfg.Allow.IsEmpty() && len(g.cfg.AppRules) == 0 && !g.d.ConfigReadOnly && g.canAutoAllow(r) {
 		// First run: persist the confirmed IP before mutating in-memory config so disk failure never diverges.
 		next := g.cfg.Clone()
 		next.Allow.AddIP(r.IP)

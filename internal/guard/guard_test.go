@@ -1718,4 +1718,47 @@ func TestPerAppRulesDistinctAllowedExitsDoNotPauseEachOther(t *testing.T) {
 	if ok, unv := EvalCountryOnlyRoute(config.Allow{}, "DE", "RU"); ok || unv {
 		t.Fatalf("expected empty Allow{} to reject CountryOnly route, got ok=%v unv=%v", ok, unv)
 	}
+
+	// 5. Sole enabled Antigravity (cfg.Apps=["antigravity"], shared Allow):
+	//    fallback disabled Claude/ChatGPT probes must neither falsely confirm an exact-IP rule
+	//    nor falsely block Antigravity when Antigravity has a valid country rule and Claude is unrouted!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"antigravity"}
+		cfg.AppRules = nil
+		cfg.Allow = config.Allow{IPs: []string{"185.10.10.10"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "185.10.10.10", Country: "DE", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "185.10.10.10", Country: "DE"},
+			{Service: "ChatGPT", IP: "185.10.10.10", Country: "DE"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	if sSoleIP := h.g.Snapshot(h.now); sSoleIP.Status != Suspect || sSoleIP.Reason != Unconfirmed || !h.p.frozen[agProc.PID] {
+		t.Fatalf("expected sole Antigravity with exact-IP shared Allow to stay Unconfirmed despite fallback Claude probe, got status=%v reason=%v", sSoleIP.Status, sSoleIP.Reason)
+	}
+
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Allow = config.Allow{Countries: []string{"DE"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "95.165.10.1", Country: "RU", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "95.165.10.1", Country: "RU"},
+			{Service: "ChatGPT", IP: "95.165.10.1", Country: "RU"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	if sSoleCC := h.g.Snapshot(h.now); sSoleCC.Status != OK || h.p.frozen[agProc.PID] {
+		t.Fatalf("expected sole Antigravity with DE country rule to run even when disabled Claude goes direct RU, got status=%v reason=%v", sSoleCC.Status, sSoleCC.Reason)
+	}
 }

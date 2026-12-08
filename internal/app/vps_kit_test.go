@@ -623,4 +623,59 @@ fi
 	if err == nil {
 		t.Fatalf("expected error when ufw delete fails, got success:\n%s", out)
 	}
+
+	// 7. CIDR canonicalization (/32 stripped to bare IP; unaligned /24 masked to network address)
+	//    and dual-stack IPv4-mapped SSH peer [::ffff:5.6.7.8]:60111 matching CIDR SSH rule 5.6.7.0/24.
+	setUFW(false, [2]string{
+		"ufw limit from 5.6.7.0/24 to any port 22 proto tcp",
+		"22/tcp LIMIT IN 5.6.7.0/24",
+	})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"SSH_CONNECTION=",
+		"MOCK_SS_ESTAB=ESTAB 0 0 [::ffff:203.0.113.10]:22 [::ffff:5.6.7.8]:60111 users:((\"sshd-session\",pid=99,fd=4))\n",
+	}, "95.165.12.44/24")
+	if err != nil {
+		t.Fatalf("expected unaligned /24 + dual-stack ::ffff: SSH peer to succeed, got err=%v\n%s", err, out)
+	}
+	finalRulesBytes, _ = os.ReadFile(ufwRules)
+	if !strings.Contains(string(finalRulesBytes), "95.165.12.0/24") || strings.Contains(string(finalRulesBytes), "95.165.12.44/24") {
+		t.Fatalf("expected canonical 95.165.12.0/24 in UFW rules, got:\n%s", string(finalRulesBytes))
+	}
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_SS_ESTAB=ESTAB 0 0 [::ffff:203.0.113.10]:22 [::ffff:5.6.7.8]:60111 users:((\"sshd-session\",pid=99,fd=4))\n",
+	}, "95.165.12.44/32")
+	if err != nil {
+		t.Fatalf("expected /32 canonicalization to bare IPv4 to succeed, got err=%v\n%s", err, out)
+	}
+	finalRulesBytes, _ = os.ReadFile(ufwRules)
+	if !strings.Contains(string(finalRulesBytes), "53/udp ALLOW IN 95.165.12.44 #") || strings.Contains(string(finalRulesBytes), "95.165.12.44/32") {
+		t.Fatalf("expected /32 stripped to bare 95.165.12.44 in UFW rules, got:\n%s", string(finalRulesBytes))
+	}
+
+	// 8. Top-to-bottom UFW rule order: an earlier DENY rule on SSH (or on port 53/443) shadowing a later ALLOW must abort!
+	setUFW(true,
+		[2]string{"ufw deny from 5.6.7.8 to any port 22 proto tcp", "22/tcp DENY IN 5.6.7.8"},
+		[2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"},
+	)
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22 5.6.7.8:60111 users:((\"sshd-session\",pid=99,fd=4))\n",
+	})
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected earlier SSH DENY rule shadowing ALLOW to abort, got err=%v out=%s", err, out)
+	}
+
+	setUFW(true, [2]string{"ufw deny 443/tcp", "443/tcp DENY IN Anywhere"})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+	}, "--force")
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected existing DENY on 443/tcp to abort before modifying UFW, got err=%v out=%s", err, out)
+	}
 }
