@@ -694,6 +694,10 @@ function appGlyph(a, size = 20) {
 // when the way is clear, shut in the status colour when not), a sentence
 // on the left saying what is going on, the exit address on the right. Under
 // it the checkpoints the traffic passes, then what lives behind the gate.
+function hasCountryOnlyExit() {
+  return !S.offline && !S.ip && !!S.country?.code && (S.routes || []).some((r) => r.countryOnly && routeOK(r));
+}
+
 function overview() {
   const cls = statusClass();
   const masked = isIPMasked();
@@ -707,12 +711,13 @@ function overview() {
   else if (S.status === "blocked") say = `${S.reasonText ? esc(S.reasonText) + ". " : ""}${t("say_blocked")}`;
   else say = `${S.reasonText ? esc(S.reasonText) + ". " : ""}${counting ? fmt("say_close", S.graceLeft) : t("say_wait")}`;
   const count = counting ? `<div class="count">${pxBar(S.graceLeft / grace, t("close_in"), Math.min(30, Math.max(6, grace)))}<span class="secs">${S.graceLeft} ${t("sec")}</span></div>` : "";
-  const ipV = S.offline ? t("offline") : S.ip ? esc(maskIP(S.ip)) : t("checking");
+  const countryOnlyExit = hasCountryOnlyExit();
+  const ipV = S.offline ? t("offline") : S.ip ? esc(maskIP(S.ip)) : countryOnlyExit ? esc(t("rm_country_hidden").replace("{cc}", S.country.code)) : t("checking");
   const intel = S.intel || {};
   const ispRaw = !S.offline && (intel.asn || intel.isp) ? [intel.asn, intel.isp].filter(Boolean).join(" · ") : "";
   const ispHtml = ispRaw ? `<div class="isp" title="${esc(ispRaw)}">${esc(ispRaw)}</div>` : "";
   let verdictTxt = "";
-  if (S.ip && !S.offline) {
+  if ((S.ip || countryOnlyExit) && !S.offline) {
     if (!S.allowedNow) verdictTxt = t("verdict_no");
     else if (!S.paused && S.reason === "intel") verdictTxt = t("verdict_intel");
     else if (!S.paused && S.reason === "route") verdictTxt = t("verdict_route");
@@ -744,7 +749,8 @@ function overview() {
   const cps = [];
   cps.push(S.network ? cp("ok", t("cp_net"), esc(S.network), t("trusted_net"))
     : cp("", t("cp_net"), S.netId ? t("usual_net") : t("unknown_net"), S.netId ? `<button class="cp-act" data-op="trust_network">${t("cp_trust")}</button>` : "", true));
-  cps.push(cp(S.offline || (S.ip && !S.allowedNow) ? "blocked" : S.ip ? "ok" : "frozen", t("exit_t"), ipV, S.country ? `${esc(S.country.code)} · ${S.allowedNow ? t("allowed_now") : t("not_allowed_now")}` : ""));
+  const exitCls = S.offline ? "blocked" : (S.ip || countryOnlyExit) ? (S.allowedNow ? "ok" : (S.reason === "unconfirmed" ? "frozen" : "blocked")) : "frozen";
+  cps.push(cp(exitCls, t("exit_t"), ipV, S.country ? `${esc(S.country.code)} · ${S.allowedNow ? t("allowed_now") : t("not_allowed_now")}` : ""));
   cps.push(S.dns ? cp(S.dnsLeak ? "frozen" : "ok", "DNS", esc(maskIP(S.dns)), S.dnsLeak ? t("dns_leak") : S.dnsCountry ? esc(S.dnsCountry.code) : t("dns_nocc")) : cp("off", "DNS", t("dns_unknown")));
   cps.push(!S.settings.check_ipv6 ? cp("off", "IPv6", t("cp_v6_off"))
     : S.ip6 ? cp(S.reason === "v6" ? "blocked" : "ok", "IPv6", esc(maskIP(S.ip6)), S.country6 ? esc(S.country6.code) : "")
@@ -770,8 +776,18 @@ function overview() {
         : `${t("cp_rt_bypass")}: ${badNames.join(", ")}`;
       cps.push(cp("blocked", t("cp_routes"), esc(badRouteVal), esc(badSummary)));
     } else if (okRts.length < rts.length) {
-      if (okRts.length === 0) cps.push(cp("frozen", t("cp_routes"), t("lk_noans")));
-      else cps.push(cp("frozen", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), esc(`${t("cp_rt_silent")}: ${failedNames.join(", ")}`)));
+      if (okRts.length === 0) {
+        cps.push(cp("frozen", t("cp_routes"), t("lk_noans")));
+      } else {
+        let silentSub = `${t("cp_rt_silent")}: ${failedNames.join(", ")}`;
+        if (okRts.every((r) => r.countryOnly)) {
+          const livePart = unverifiedRts.length
+            ? t("rm_country_hidden").replace("{cc}", okRts[0].country || "?")
+            : `${routeLabel(okRts[0].service)} (${okRts[0].country || "?"})`;
+          silentSub = `${livePart} · ${silentSub}`;
+        }
+        cps.push(cp("frozen", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), esc(silentSub)));
+      }
     } else if ((!S.paused && S.status !== "ok" && S.reason === "unconfirmed") || unverifiedRts.length) {
       const ccs = [...new Set(okRts.map((r) => r.country).filter(Boolean))];
       const sub = unverifiedRts.length
@@ -961,7 +977,8 @@ function allowEditor(r, app = "") {
 function allowNowCard() {
   const masked = isIPMasked();
   const maskTitle = masked ? t("unmask_ip") : t("mask_ip");
-  const ipV = S.offline ? t("offline") : S.ip ? esc(maskIP(S.ip)) : t("checking");
+  const countryOnlyExit = hasCountryOnlyExit();
+  const ipV = S.offline ? t("offline") : S.ip ? esc(maskIP(S.ip)) : countryOnlyExit ? esc(t("rm_country_hidden").replace("{cc}", S.country.code)) : t("checking");
   const where = !S.offline && S.country ? country(S.country) : "";
   const intel = S.intel || {};
   const ispRaw = !S.offline && (intel.asn || intel.isp) ? [intel.asn, intel.isp].filter(Boolean).join(" · ") : "";

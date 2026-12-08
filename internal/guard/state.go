@@ -151,8 +151,9 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		gs.Running = procs.AppNames(gr.running)
 		s.Running = append(s.Running, gr.running...)
 		s.Frozen += len(gr.frozen)
+		hasEgress := g.ip != "" || g.hasLiveCountryOnlyRoute()
 		if gr.key == "" {
-			s.AllowedNow = g.ip != "" && !g.offline && g.verdict(gr) == NoReason
+			s.AllowedNow = hasEgress && !g.offline && g.verdict(gr) == NoReason
 		}
 		if gr.key == "" && len(gr.tgts) == 0 && len(g.groups) > 1 {
 			s.Groups = append(s.Groups, gs)
@@ -165,7 +166,7 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		s.Groups = append(s.Groups, gs)
 	}
 	if len(g.groups) > 1 && len(g.groups[0].tgts) == 0 {
-		s.AllowedNow = g.ip != "" && !g.offline && s.Status == OK
+		s.AllowedNow = (g.ip != "" || g.hasLiveCountryOnlyRoute()) && !g.offline && s.Status == OK
 	}
 	if g.cfg.SplitMode && g.directIPChanged && !s.AllowedNow && !s.Paused() {
 		s.DirectIPChanged = true

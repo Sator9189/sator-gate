@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/guard"
 	"github.com/sator/sator-gate/internal/netwatch"
+	"github.com/sator/sator-gate/internal/procs"
 )
 
 func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
@@ -229,5 +231,101 @@ func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	}
 	if !repPerApp.Routes[3].Allowed || !repPerApp.Routes[3].UnverifiedIP {
 		t.Fatalf("expected Antigravity under exact-IP app_rule to have UnverifiedIP=true, got %+v", repPerApp.Routes[3])
+	}
+}
+
+type fakeAppProcs struct {
+	list   []procs.Proc
+	frozen map[int]bool
+}
+
+func (f *fakeAppProcs) List() ([]procs.Proc, error) {
+	out := make([]procs.Proc, len(f.list))
+	copy(out, f.list)
+	for i := range out {
+		out[i].StopKnown = true
+		out[i].Stopped = f.frozen[out[i].PID]
+	}
+	return out, nil
+}
+func (f *fakeAppProcs) Freeze(p procs.Proc) error { f.frozen[p.PID] = true; return nil }
+func (f *fakeAppProcs) Resume(p procs.Proc) error { delete(f.frozen, p.PID); return nil }
+func (f *fakeAppProcs) Close(procs.Proc) error    { return nil }
+func (f *fakeAppProcs) Kill(procs.Proc) error     { return nil }
+
+func TestSoleAntigravityFallbackFailureEndToEndPipeline(t *testing.T) {
+	// Codex 2401b4c #5: Drive ONE raw probe dataset through the real Runner probe assembler -> Guard -> Snapshot:
+	// - Only Antigravity is protected (Apps: ["antigravity"], SplitMode: true, BlockWhenOffline: true);
+	// - TargetsForConfig adds fallback probes [Claude, ChatGPT, Antigravity];
+	// - Both fallback IP probes (Claude & ChatGPT) fail, while Google (Antigravity) answers X-Country: DE!
+	targets := netwatch.TargetsForConfig([]string{"antigravity"}, nil)
+	if len(targets) != 3 {
+		t.Fatalf("expected 3 targets (Claude, ChatGPT, Antigravity), got %+v", targets)
+	}
+	rawRoutes := []netwatch.RouteCheck{
+		{Service: "Claude", Error: true},
+		{Service: "ChatGPT", Error: true},
+		{Service: "Antigravity", Country: "DE", CountryOnly: true},
+	}
+	rawDirect := netwatch.IPResult{IP: "95.165.12.44", Votes: 2}
+	countryLookup := func(ip string) string {
+		if ip == "95.165.12.44" {
+			return "RU"
+		}
+		return ""
+	}
+
+	// 1. Explicitly allowed country (Countries: ["DE"]): repeated polls must NOT falsely mark Offline or freeze Antigravity,
+	//    while Snapshot.Routes still reports both live Antigravity (DE) and failed fallback services (Claude, ChatGPT).
+	cfgCountry := config.Default()
+	cfgCountry.SplitMode = true
+	cfgCountry.BlockWhenOffline = true
+	cfgCountry.Apps = []string{"antigravity"}
+	cfgCountry.Allow = config.Allow{Countries: []string{"DE"}}
+	cfgCountry.AllowInitialized = true
+
+	fp := &fakeAppProcs{
+		list:   []procs.Proc{{PID: 701, Start: 1, Name: "Antigravity", Path: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"}},
+		frozen: map[int]bool{},
+	}
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	g := guard.New(cfgCountry, guard.Deps{
+		Fingerprint: func() string { return "en0=1" },
+		StartProbe:  func(uint64, *config.Config) {},
+		Procs:       fp,
+	})
+	g.Step(now)
+
+	probe1 := assembleProbeResult(cfgCountry, guard.ProbeResult{NetID: "net1"}, rawDirect, nil, netwatch.IPResult{}, netwatch.ErrOffline, rawRoutes, countryLookup)
+	if probe1.Err != nil || probe1.Country != "DE" {
+		t.Fatalf("assembleProbeResult falsely reported ErrOffline when Antigravity answered DE: %+v", probe1)
+	}
+	g.HandleProbe(now, probe1)
+	now = now.Add(2 * time.Second)
+	g.Step(now)
+	// Deliver a second identical poll to verify anti-flap / repeated-poll behavior stays OK!
+	g.HandleProbe(now, probe1)
+	snapOK := g.Snapshot(now)
+	if snapOK.Status != guard.OK || snapOK.Offline || !snapOK.AllowedNow || fp.frozen[701] {
+		t.Fatalf("expected sole Antigravity on explicitly allowed country DE to stay OK & unfrozen across repeated fallback failures, got status=%v reason=%v offline=%v allowedNow=%v frozen=%v",
+			snapOK.Status, snapOK.Reason, snapOK.Offline, snapOK.AllowedNow, fp.frozen[701])
+	}
+	if len(snapOK.Routes) != 3 || !snapOK.Routes[0].Error || !snapOK.Routes[1].Error || snapOK.Routes[2].Error || snapOK.Routes[2].Country != "DE" {
+		t.Fatalf("expected Snapshot.Routes to distinguish live Antigravity (DE) from failed fallback Claude/ChatGPT, got %+v", snapOK.Routes)
+	}
+
+	// 2. Exact-IP rule (IPs: ["185.10.10.10"], zero countries) on the EXACT same raw probe dataset:
+	//    must remain Unconfirmed (Antigravity paused)!
+	cfgExactIP := cfgCountry.Clone()
+	cfgExactIP.Allow = config.Allow{IPs: []string{"185.10.10.10"}}
+	g.SetConfig(now, cfgExactIP)
+	now = now.Add(time.Second)
+	probe2 := assembleProbeResult(cfgExactIP, guard.ProbeResult{NetID: "net1"}, rawDirect, nil, netwatch.IPResult{}, netwatch.ErrOffline, rawRoutes, countryLookup)
+	g.HandleProbe(now, probe2)
+	g.Step(now)
+	snapIP := g.Snapshot(now)
+	if snapIP.Status != guard.Suspect || snapIP.Reason != guard.Unconfirmed || snapIP.AllowedNow || !fp.frozen[701] {
+		t.Fatalf("expected exact-IP rule on same raw probe dataset to remain Unconfirmed (paused), got status=%v reason=%v allowedNow=%v frozen=%v",
+			snapIP.Status, snapIP.Reason, snapIP.AllowedNow, fp.frozen[701])
 	}
 }

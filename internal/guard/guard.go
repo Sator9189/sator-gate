@@ -798,7 +798,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 
 	if g.offline {
 		g.emit(now, Event{Kind: EvOnline, IP: r.IP, Country: r.Country})
-	} else if g.ip != "" && r.IP != g.ip {
+	} else if g.ip != "" && r.IP != "" && r.IP != g.ip {
 		g.emit(now, Event{Kind: EvIPChanged, IP: r.IP, Country: r.Country})
 	}
 	g.offline, g.ip, g.country = false, r.IP, r.Country
@@ -930,7 +930,20 @@ func (g *Guard) allRoutesFailed() bool {
 	return true
 }
 
-func countryOnlyConfirmedIn(routes []RouteResult, a config.Allow, directCountry string) bool {
+func hasLiveCountryOnlyRouteIn(routes []RouteResult) bool {
+	for _, rt := range routes {
+		if !rt.Error && rt.CountryOnly && strings.TrimSpace(rt.Country) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) hasLiveCountryOnlyRoute() bool {
+	return g.cfg != nil && g.cfg.SplitMode && hasLiveCountryOnlyRouteIn(g.routes)
+}
+
+func countryOnlyConfirmedIn(routes []RouteResult, a config.Allow, directCountry string, requireExplicitCountry bool) bool {
 	// An exact-IP-only rule (no allowed countries) cannot be confirmed by a CountryOnly probe alone
 	// when the group has zero IP-returning probes of its own.
 	if len(a.IPs) > 0 && len(a.Countries) == 0 {
@@ -940,9 +953,14 @@ func countryOnlyConfirmedIn(routes []RouteResult, a config.Allow, directCountry 
 		if rt.Error || !rt.CountryOnly || rt.Country == "" {
 			continue
 		}
-		if ok, _ := EvalCountryOnlyRoute(a, rt.Country, directCountry); ok {
-			return true
+		ok, unverified := EvalCountryOnlyRoute(a, rt.Country, directCountry)
+		if !ok {
+			continue
 		}
+		if requireExplicitCountry && unverified {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -1078,7 +1096,7 @@ func (g *Guard) verdict(gr *group) Reason {
 				if allowedCount < need {
 					return Unconfirmed
 				}
-			} else if !countryOnlyConfirmedIn(scoped, a, g.directCountry) {
+			} else if !countryOnlyConfirmedIn(scoped, a, g.directCountry, g.ip == "") {
 				return Unconfirmed
 			}
 		}
@@ -1123,7 +1141,7 @@ func (g *Guard) verdict(gr *group) Reason {
 }
 
 func (g *Guard) reevaluateAll(now time.Time) {
-	if g.offline || g.ip == "" {
+	if g.offline || (g.ip == "" && !g.hasLiveCountryOnlyRoute()) {
 		return
 	}
 	allOK := true

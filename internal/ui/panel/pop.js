@@ -51,7 +51,7 @@ const L = {
     gate_ok: "Ворота открыты", gate_frozen: "Ворота закрыты", gate_blocked: "Ворота заперты", gate_starting: "Проверяю выход", gate_paused: "Охрана отдыхает",
     st_ok: "проход открыт", st_frozen: "пауза", st_starting: "проверка", st_blocked: "закрыто", st_paused: "защита на паузе",
     exit_t: "Выход", kpp: "КПП", behind: "За воротами",
-    allowed: "разрешено", not_allowed: "не разрешено", offline: "Нет интернета", checking: "Проверяю…",
+    allowed: "разрешено", not_allowed: "не разрешено", offline: "Нет интернета", checking: "Проверяю…", by_country: "Страна {cc} (IP скрыт)",
     v6_none: "IPv6 закрыт", v6_unverified: "IPv6 не проверен", v6: "IPv6", dns_ok: "DNS в той же стране", dns_leak: "DNS мимо VPN", others: "Другой IP у части сервисов",
     route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", split_tag: "Раздельный / Smart DNS", direct_l: "Прямой",
     smartdns_ip_changed: "Домашний IP сменился: обновите привязку в Smart DNS",
@@ -90,7 +90,7 @@ const L = {
     gate_ok: "Gate is open", gate_frozen: "Gate is shut", gate_blocked: "Gate is locked", gate_starting: "Checking the exit", gate_paused: "Guard is off duty",
     st_ok: "way is clear", st_frozen: "paused", st_starting: "checking", st_blocked: "closed", st_paused: "protection paused",
     exit_t: "Exit", kpp: "Checkpoints", behind: "Behind the gate",
-    allowed: "allowed", not_allowed: "not allowed", offline: "No internet", checking: "Checking…",
+    allowed: "allowed", not_allowed: "not allowed", offline: "No internet", checking: "Checking…", by_country: "Country {cc} (IP hidden)",
     v6_none: "IPv6 is off", v6_unverified: "IPv6 unverified", v6: "IPv6", dns_ok: "DNS in the same country", dns_leak: "DNS bypasses the VPN", others: "Some services see another IP",
     route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", split_tag: "Split / Smart DNS", direct_l: "Direct",
     smartdns_ip_changed: "Home IP changed: update Smart DNS IP binding",
@@ -356,7 +356,8 @@ function hero() {
   const ring = countdown
     ? `<div class="count">${pxBar(S.graceLeft / grace, t("close_in"), Math.min(20, Math.max(6, grace)))}<span>${S.graceLeft} ${t("sec")}</span></div>`
     : "";
-  const ipText = S.offline ? t("offline") : S.ip ? maskIP(S.ip) : t("checking");
+  const hasCountryExit = !S.offline && !S.ip && !!S.country?.code && (S.routes || []).some((r) => !r.error && r.countryOnly && r.country);
+  const ipText = S.offline ? t("offline") : S.ip ? maskIP(S.ip) : hasCountryExit ? t("by_country").replace("{cc}", S.country.code) : t("checking");
   const where = S.country ? `${country(S.country)} · ${S.allowedNow ? t("allowed") : t("not_allowed")}` : "&nbsp;";
   const intel = S.intel || {};
   const ispRaw = !S.offline && (intel.asn || intel.isp) ? [intel.asn, intel.isp].filter(Boolean).join(" · ") : "";
