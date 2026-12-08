@@ -130,11 +130,11 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			need := c.Need()
 			if c.SplitMode {
-				need = 1
+				v4, err4 = netwatch.PublicIPDirect(pctx, c.IPServices, httpTimeout, false, 1)
+				return
 			}
-			v4, err4 = netwatch.PublicIP(pctx, c.IPServices, httpTimeout, false, need)
+			v4, err4 = netwatch.PublicIP(pctx, c.IPServices, httpTimeout, false, c.Need())
 		}()
 
 		if c.CheckIPv6 && !c.SplitMode {

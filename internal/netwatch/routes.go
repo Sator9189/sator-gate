@@ -135,6 +135,17 @@ func TargetsForConfig(apps []string, custom []config.CustomApp) []RouteTarget {
 	return TargetsForApps(ids)
 }
 
+// CountIPTargets returns how many targets report an IPv4/IPv6 address (excluding CountryOnly probes).
+func CountIPTargets(targets []RouteTarget) int {
+	n := 0
+	for _, t := range targets {
+		if !t.CountryOnly {
+			n++
+		}
+	}
+	return n
+}
+
 // CheckRoutes queries each AI trace endpoint concurrently using the current
 // system proxy settings and without keep-alive reuse.
 func CheckRoutes(ctx context.Context, targets []RouteTarget, timeout time.Duration) []RouteCheck {

@@ -106,6 +106,12 @@ func TestTargetsForAppsAndConfig(t *testing.T) {
 	if len(withBoth) != 3 || withBoth[0].Service != "Claude" || withBoth[1].Service != "Kimi" || withBoth[2].Service != "Grok" {
 		t.Fatalf("expected Claude, Kimi and Grok targets, got %+v", withBoth)
 	}
+
+	// Claude + Antigravity: 2 targets total, but only 1 IP-reporting target (for CLI `allow` quorum).
+	ca := TargetsForConfig([]string{"claude", "antigravity"}, nil)
+	if len(ca) != 2 || CountIPTargets(ca) != 1 {
+		t.Fatalf("expected 2 targets with 1 IP target for claude+antigravity, got len=%d ip=%d (%+v)", len(ca), CountIPTargets(ca), ca)
+	}
 }
 
 func TestDiagnosticRouteTargets(t *testing.T) {

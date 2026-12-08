@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,13 +28,25 @@ type LeakReport struct {
 }
 
 // LeakIP is one address with its country and whether the shared rules allow it.
+// For CountryOnly probes (e.g. Google X-Country for Antigravity), UnverifiedIP is
+// true when the country is foreign and non-leaking, yet not covered by an explicit
+// country rule (for instance, under an IP-only allowlist where the exact egress IP is hidden).
 type LeakIP struct {
-	Service     string `json:"service,omitempty"`
-	IP          string `json:"ip"`
-	Country     string `json:"country"`
-	CountryOnly bool   `json:"countryOnly,omitempty"`
-	Allowed     bool   `json:"allowed"`
-	Error       bool   `json:"error,omitempty"`
+	Service      string `json:"service,omitempty"`
+	IP           string `json:"ip"`
+	Country      string `json:"country"`
+	CountryOnly  bool   `json:"countryOnly,omitempty"`
+	UnverifiedIP bool   `json:"unverifiedIp,omitempty"`
+	Allowed      bool   `json:"allowed"`
+	Error        bool   `json:"error,omitempty"`
+}
+
+func isGeoBlockedAILeakCountry(cc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU":
+		return true
+	}
+	return false
 }
 
 type leakDeps struct {
@@ -108,7 +121,7 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 				if l.IP != "" {
 					l.Allowed = cfg.Allow.Matches(l.IP, l.Country)
 				} else {
-					l.Allowed = cfg.Allow.Matches("", l.Country)
+					l.Allowed = cfg.Allow.MatchesCountry(l.Country)
 				}
 			}
 			routes = append(routes, l)
@@ -149,27 +162,46 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 
 	wg.Wait()
 
-	// For country-only AI routes (e.g. Google / Antigravity X-Country header),
-	// also treat the route as allowed when its country matches a confirmed allowed
-	// IP route or allowed egress IP (for IP-only allowlists).
-	allowedCountries := map[string]bool{}
-	for _, rt := range r.Routes {
-		if !rt.Error && !rt.CountryOnly && rt.Allowed && rt.Country != "" {
-			allowedCountries[rt.Country] = true
+	// Hybrid evaluation for CountryOnly AI routes (Google / Antigravity X-Country):
+	// - Explicitly allowed country rule -> Allowed=true, UnverifiedIP=false (green).
+	// - Matches unallowed home/direct country or geo-blocked AI country -> Allowed=false (red leak).
+	// - Foreign non-leaking country without an explicit country rule (e.g. IP-only allowlist
+	//   or diverging NL vs DE geo-IP database) -> Allowed=true, UnverifiedIP=true (honest amber badge).
+	homeCC := ""
+	directPool := r.V4
+	if r.Proxy != "" && len(r.Direct) > 0 {
+		for _, dAns := range r.Direct {
+			if !dAns.Error && dAns.Country != "" {
+				directPool = r.Direct
+				break
+			}
 		}
 	}
-	if !cfg.SplitMode {
-		for _, a := range r.V4 {
-			if !a.Error && a.Allowed && a.Country != "" {
-				allowedCountries[a.Country] = true
+	if cfg.SplitMode || r.Proxy != "" {
+		for _, a := range directPool {
+			if !a.Error && a.Country != "" {
+				homeCC = a.Country
+				break
 			}
 		}
 	}
 	for i := range r.Routes {
 		rt := &r.Routes[i]
-		if !rt.Error && rt.CountryOnly && !rt.Allowed && rt.Country != "" && allowedCountries[rt.Country] {
-			rt.Allowed = true
+		if rt.Error || !rt.CountryOnly || rt.Country == "" {
+			continue
 		}
+		if cfg.Allow.MatchesCountry(rt.Country) {
+			rt.Allowed = true
+			rt.UnverifiedIP = false
+			continue
+		}
+		if (homeCC != "" && strings.EqualFold(rt.Country, homeCC)) || isGeoBlockedAILeakCountry(rt.Country) {
+			rt.Allowed = false
+			rt.UnverifiedIP = false
+			continue
+		}
+		rt.Allowed = true
+		rt.UnverifiedIP = true
 	}
 
 	if cfg.IPIntelCheck {

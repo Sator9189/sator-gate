@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/netwatch"
 	"github.com/sator/sator-gate/internal/procs"
 )
 
@@ -188,15 +189,15 @@ type Guard struct {
 	known                   bool // at least one check finished
 	lastFP                  string
 	nextCheck               time.Time
-	probing         bool
-	probeGen        uint64
-	probeStarted    time.Time
-	transientMisses int
-	pausedUntil     time.Time
-	recovered    bool
-	lastStep     time.Time
-	dnsWarned    string
-	intelWarned  string
+	probing                 bool
+	probeGen                uint64
+	probeStarted            time.Time
+	transientMisses         int
+	pausedUntil             time.Time
+	recovered               bool
+	lastStep                time.Time
+	dnsWarned               string
+	intelWarned             string
 
 	counters Counters
 	history  []Event
@@ -339,21 +340,40 @@ func (g *Guard) dnsLeak(a config.Allow) bool {
 	return g.dnsCC != "" && g.country != "" && g.dnsCC != g.country && !slices.Contains(a.Countries, g.dnsCC)
 }
 
+// isGeoBlockedAICountry reports jurisdictions commonly geo-blocked by major AI providers.
+func isGeoBlockedAICountry(cc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU":
+		return true
+	}
+	return false
+}
+
+// countryOnlyBypass treats a country-only probe (Google X-Country for Antigravity)
+// as a route bypass ONLY on an explicit leak signal: the country is not allowed by
+// country rule AND either matches the unallowed home/direct country or is a geo-blocked
+// AI jurisdiction. Diverging foreign geo-IP databases (e.g. NL vs DE) never freeze apps.
+func countryOnlyBypass(a config.Allow, rtCountry, directCountry string) bool {
+	cc := strings.ToUpper(strings.TrimSpace(rtCountry))
+	if cc == "" || a.MatchesCountry(cc) {
+		return false
+	}
+	if directCountry != "" && strings.EqualFold(cc, directCountry) {
+		return true
+	}
+	return isGeoBlockedAICountry(cc)
+}
+
 func (g *Guard) routeBypass(a config.Allow) (RouteResult, bool) {
 	for _, rt := range g.routes {
 		if rt.Error || (rt.IP == "" && rt.Country == "") {
 			continue
 		}
 		if rt.IP == "" {
-			// Country-only probe (e.g. Google / Antigravity via X-Country header):
-			// allowed when its country is on the allow-list or matches the confirmed allowed egress country.
-			if a.Matches("", rt.Country) {
-				continue
+			if countryOnlyBypass(a, rt.Country, g.directCountry) {
+				return rt, true
 			}
-			if g.country != "" && rt.Country == g.country && a.Matches(g.ip, g.country) {
-				continue
-			}
-			return rt, true
+			continue
 		}
 		if !a.Matches(rt.IP, rt.Country) {
 			return rt, true
@@ -553,7 +573,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 				need = max(1, g.cfg.MinAgree)
 			}
 		}
-		if r.Votes < need {
+		if r.Votes < need || ((g.cfg.SplitMode || g.cfg.RouteCheck) && !g.trusted() && !g.probeHasRouteBypass(r) && g.anyGroupRouteFailedFor(r.Routes)) {
 			g.transientMisses++
 			g.nextCheck = now.Add(2 * time.Second)
 			return
@@ -637,6 +657,26 @@ func (g *Guard) splitNeed() int {
 	return min(max(1, g.cfg.MinAgree), n)
 }
 
+// splitAllowedIPCount counts successful IP-bearing AI routes allowed by rule a.
+// When routes were not populated (synthetic unit tests), it falls back to unanimous g.votes.
+func (g *Guard) splitAllowedIPCount(a config.Allow) int {
+	if len(g.routes) == 0 {
+		if len(g.others) > 0 {
+			return 0
+		}
+		return g.votes
+	}
+	n := 0
+	for _, rt := range g.routes {
+		if !rt.Error && !rt.CountryOnly && rt.IP != "" && a.Matches(rt.IP, rt.Country) {
+			n++
+		}
+	}
+	return n
+}
+
+// canAutoAllow intentionally requires a single unanimous IP (len(r.Others) == 0)
+// so first-run auto-allow never authorizes only half of a multi-IP split tunnel.
 func (g *Guard) canAutoAllow(r ProbeResult) bool {
 	if r.IP == "" || len(r.Others) > 0 {
 		return false
@@ -660,13 +700,50 @@ func (g *Guard) allRoutesFailed() bool {
 }
 
 func (g *Guard) groupRouteFailed(gr *group) bool {
-	if len(g.routes) == 0 {
+	return groupRouteFailedIn(gr, g.routes)
+}
+
+func (g *Guard) anyGroupRouteFailedFor(routes []RouteResult) bool {
+	for _, gr := range g.groups {
+		if groupRouteFailedIn(gr, routes) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) probeHasRouteBypass(r ProbeResult) bool {
+	for _, gr := range g.groups {
+		a := g.allowFor(gr)
+		for _, rt := range r.Routes {
+			if rt.Error || (rt.IP == "" && rt.Country == "") {
+				continue
+			}
+			if rt.IP == "" {
+				if countryOnlyBypass(a, rt.Country, r.DirectCountry) {
+					return true
+				}
+				continue
+			}
+			if !a.Matches(rt.IP, rt.Country) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func groupRouteFailedIn(gr *group, routes []RouteResult) bool {
+	if len(routes) == 0 {
 		return false
 	}
 	failed := map[string]bool{}
-	for _, rt := range g.routes {
+	hasLiveIPRoute := false
+	for _, rt := range routes {
 		if rt.Error || (rt.IP == "" && rt.Country == "") {
 			failed[strings.ToLower(rt.Service)] = true
+		} else if !rt.CountryOnly && rt.IP != "" {
+			hasLiveIPRoute = true
 		}
 	}
 	if len(failed) == 0 {
@@ -687,7 +764,9 @@ func (g *Guard) groupRouteFailed(gr *group) bool {
 				return true
 			}
 		case "antigravity", "gemini":
-			if failed["antigravity"] {
+			// A lone failure of clientservices.googleapis.com (CountryOnly) while IP routes
+			// are healthy must not freeze the group on its own.
+			if failed["antigravity"] && !hasLiveIPRoute {
 				return true
 			}
 		case "perplexity":
@@ -718,14 +797,16 @@ func (g *Guard) verdict(gr *group) Reason {
 	}
 	if g.cfg.SplitMode {
 		// In split-tunnel mode, AI routes are the source of truth; direct traffic may use the home IP.
-		if g.votes < g.splitNeed() {
-			return Unconfirmed
-		}
-		if len(g.others) > 0 {
-			return RouteBypass
-		}
+		// Different AI services may legitimately exit via different allowed IPs as long as every
+		// responding route passes rule a and total allowed IP answers reach splitNeed().
 		if _, bad := g.routeBypass(a); bad {
 			return RouteBypass
+		}
+		if g.splitAllowedIPCount(a) < g.splitNeed() {
+			return Unconfirmed
+		}
+		if g.allRoutesFailed() || g.groupRouteFailed(gr) {
+			return Unconfirmed
 		}
 		if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "block" && g.intelBad() {
 			return IntelRisk
@@ -1138,6 +1219,11 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 			}
 		}
 	}
+	routeTargetsChanged := prev != nil && (c.RouteCheck || c.SplitMode) &&
+		!slices.Equal(
+			netwatch.TargetsForConfig(prev.Apps, prev.CustomApps),
+			netwatch.TargetsForConfig(c.Apps, c.CustomApps),
+		)
 	netChanged := prev == nil ||
 		prev.SplitMode != c.SplitMode ||
 		prev.RouteCheck != c.RouteCheck ||
@@ -1145,7 +1231,8 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 		prev.DNSCheck != c.DNSCheck ||
 		prev.MinAgree != c.MinAgree ||
 		!slices.Equal(prev.IPServices, c.IPServices) ||
-		!slices.Equal(prev.IPv6Services, c.IPv6Services)
+		!slices.Equal(prev.IPv6Services, c.IPv6Services) ||
+		routeTargetsChanged
 	if resumed := g.setConfig(c); len(resumed) > 0 {
 		g.emit(now, Event{Kind: EvResumed, IP: g.ip, Country: g.country, Apps: procs.AppNames(resumed), Notify: true})
 	}
@@ -1179,6 +1266,10 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 	}
 	g.maybeWarnIntel(now)
 	g.reevaluateAll(now)
+	if g.cfg.SplitMode && g.allOK() && !g.paused(now) {
+		g.directIPChanged = false
+		g.prevDirectIP = ""
+	}
 	g.enforce(now)
 	return nil
 }

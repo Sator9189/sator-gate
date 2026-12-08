@@ -68,17 +68,29 @@ type IPResult struct {
 // Confirmed reports whether at least need services agree and none disagrees.
 func (r IPResult) Confirmed(need int) bool { return r.Votes >= need && len(r.Others) == 0 }
 
-// PublicIP asks all services concurrently and waits for every answer within timeout
-// so a slower disagreeing service is never dropped from Others.
-// v6 selects IPv6; with no IPv6 connectivity it returns ErrOffline quickly.
+var systemProxy = SystemProxy
+
+// PublicIP asks all services concurrently through the active system proxy (if any)
+// and waits for every answer within timeout so a slower disagreeing service is never
+// dropped from Others. v6 selects IPv6; with no IPv6 connectivity it returns ErrOffline quickly.
 func PublicIP(ctx context.Context, services []string, timeout time.Duration, v6 bool, _ int) (IPResult, error) {
+	return publicIPWithProxy(ctx, services, timeout, v6, systemProxy())
+}
+
+// PublicIPDirect measures the public IP strictly bypassing any system HTTP/SOCKS proxy.
+// Used in split_mode so DirectIP reflects the user's direct egress rather than a local proxy.
+func PublicIPDirect(ctx context.Context, services []string, timeout time.Duration, v6 bool, _ int) (IPResult, error) {
+	return publicIPWithProxy(ctx, services, timeout, v6, nil)
+}
+
+func publicIPWithProxy(ctx context.Context, services []string, timeout time.Duration, v6 bool, proxy *url.URL) (IPResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	network := "tcp4"
 	if v6 {
 		network = "tcp6"
 	}
-	c := client(SystemProxy(), timeout, network)
+	c := client(proxy, timeout, network)
 	answers := make(chan string, len(services))
 	var wg sync.WaitGroup
 	for _, s := range services {

@@ -76,8 +76,8 @@ func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	if report.Routes[2].Service != "AI: Cursor" || !report.Routes[2].Allowed || report.Routes[2].IP != "64.49.12.139" {
 		t.Fatalf("unexpected Cursor route: %+v", report.Routes[2])
 	}
-	if report.Routes[3].Service != "AI: Antigravity" || report.Routes[3].Error || !report.Routes[3].CountryOnly || !report.Routes[3].Allowed || report.Routes[3].Country != "US" {
-		t.Fatalf("unexpected Antigravity route: %+v", report.Routes[3])
+	if report.Routes[3].Service != "AI: Antigravity" || report.Routes[3].Error || !report.Routes[3].CountryOnly || !report.Routes[3].Allowed || !report.Routes[3].UnverifiedIP || report.Routes[3].Country != "US" {
+		t.Fatalf("unexpected Antigravity route under IP-only allowlist (expected Allowed=true, UnverifiedIP=true): %+v", report.Routes[3])
 	}
 	if !report.Routes[5].Error || report.Routes[5].Allowed {
 		t.Fatalf("expected Kimi error route, got %+v", report.Routes[5])
@@ -87,5 +87,59 @@ func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	}
 	if intelQueriedIP != "64.49.12.139" || report.Intel == nil || report.Intel.TrustScore != 98 {
 		t.Fatalf("expected intel looked up for AI route IP, got ip=%q intel=%+v", intelQueriedIP, report.Intel)
+	}
+
+	// Multi-country allowlist: Claude/ChatGPT exit via US while Antigravity (CountryOnly) exits via NL -> Allowed must be true.
+	cfgMulti := config.Default()
+	cfgMulti.SplitMode = true
+	cfgMulti.IPIntelCheck = false
+	cfgMulti.Allow.Countries = []string{"US", "NL"}
+	repMulti := checkLeaksWith(context.Background(), cfgMulti, leakDeps{
+		systemProxy: func() *url.URL { return nil },
+		eachService: func(_ context.Context, services []string, _ time.Duration, _, _ bool) []netwatch.Answer {
+			return []netwatch.Answer{{Service: services[0], IP: "95.165.12.44"}}
+		},
+		checkRoutes: func(_ context.Context, targets []netwatch.RouteTarget, _ time.Duration) []netwatch.RouteCheck {
+			out := make([]netwatch.RouteCheck, len(targets))
+			for i, tgt := range targets {
+				if tgt.CountryOnly {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, Country: "NL", CountryOnly: true}
+				} else {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, IP: "64.49.12.139", Country: "US"}
+				}
+			}
+			return out
+		},
+		dnsResolver: func(context.Context) string { return "77.88.8.8" },
+		country:     func(_ context.Context, _ string, _ time.Duration) string { return "RU" },
+		lookupIntel: func(_ context.Context, _ string, _ time.Duration) netwatch.IPIntel { return netwatch.IPIntel{} },
+	})
+	if repMulti.Routes[3].Service != "AI: Antigravity" || repMulti.Routes[3].Country != "NL" || !repMulti.Routes[3].Allowed || repMulti.Routes[3].UnverifiedIP {
+		t.Fatalf("expected Antigravity NL explicitly allowed (UnverifiedIP=false) under multi-country allowlist, got %+v", repMulti.Routes[3])
+	}
+
+	// Home/geo-blocked country leak on Antigravity -> Allowed=false, UnverifiedIP=false.
+	repLeak := checkLeaksWith(context.Background(), cfgMulti, leakDeps{
+		systemProxy: func() *url.URL { return nil },
+		eachService: func(_ context.Context, services []string, _ time.Duration, _, _ bool) []netwatch.Answer {
+			return []netwatch.Answer{{Service: services[0], IP: "95.165.12.44"}}
+		},
+		checkRoutes: func(_ context.Context, targets []netwatch.RouteTarget, _ time.Duration) []netwatch.RouteCheck {
+			out := make([]netwatch.RouteCheck, len(targets))
+			for i, tgt := range targets {
+				if tgt.CountryOnly {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, Country: "RU", CountryOnly: true}
+				} else {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, IP: "64.49.12.139", Country: "US"}
+				}
+			}
+			return out
+		},
+		dnsResolver: func(context.Context) string { return "77.88.8.8" },
+		country:     func(_ context.Context, _ string, _ time.Duration) string { return "RU" },
+		lookupIntel: func(_ context.Context, _ string, _ time.Duration) netwatch.IPIntel { return netwatch.IPIntel{} },
+	})
+	if repLeak.Routes[3].Allowed || repLeak.Routes[3].UnverifiedIP {
+		t.Fatalf("expected Antigravity RU leak to be Allowed=false, UnverifiedIP=false, got %+v", repLeak.Routes[3])
 	}
 }

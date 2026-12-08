@@ -44,8 +44,8 @@ type Server struct {
 	UpdateInfo      func() UpdateInfo
 	InstallUpdate   func()
 	OpenPanel       func(page string)
-	ExportDir       string               // optional override for .mobileconfig export; defaults to ~/Downloads
-	RevealFunc      func(string) error   // optional override for Reveal; defaults to app.Reveal
+	ExportDir       string             // optional override for .mobileconfig export; defaults to ~/Downloads
+	RevealFunc      func(string) error // optional override for Reveal; defaults to app.Reveal
 
 	news *whatsNew
 
@@ -634,6 +634,10 @@ type action struct {
 	Op        string          `json:"op"`
 	Value     string          `json:"value"`
 	App       string          `json:"app"`
+	Preset    string          `json:"preset"`
+	ServerURL string          `json:"serverUrl"`
+	VPSIP     string          `json:"vpsIp"`
+	ClientIP  string          `json:"clientIp"`
 	Minutes   int             `json:"minutes"`
 	IPs       []string        `json:"ips"`
 	Countries []string        `json:"countries"`
@@ -660,9 +664,17 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Op == "export_mobileconfig" {
+		preset := strings.TrimSpace(a.Preset)
+		if preset == "" {
+			preset = a.App
+		}
+		serverURL := strings.TrimSpace(a.ServerURL)
+		if serverURL == "" {
+			serverURL = a.Value
+		}
 		path, err := app.SaveMobileConfig(app.MobileConfigOptions{
-			Preset:    a.App,
-			ServerURL: a.Value,
+			Preset:    preset,
+			ServerURL: serverURL,
 		}, s.ExportDir)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -678,9 +690,17 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Op == "export_vps_kit" {
+		vpsIP := strings.TrimSpace(a.VPSIP)
+		if vpsIP == "" {
+			vpsIP = a.Value
+		}
+		clientIP := strings.TrimSpace(a.ClientIP)
+		if clientIP == "" {
+			clientIP = a.App
+		}
 		path, count, err := app.SaveVPSKit(app.VPSKitOptions{
-			VPSIP:    a.Value,
-			ClientIP: a.App,
+			VPSIP:    vpsIP,
+			ClientIP: clientIP,
 			Groups:   a.Groups,
 			Lang:     Lang,
 		}, s.ExportDir)

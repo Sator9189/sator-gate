@@ -377,6 +377,9 @@ func IPWithCountry(ip, cc string) string {
 	if cc == "" {
 		return ip
 	}
+	if ip == "" {
+		return Country(cc)
+	}
 	return ip + ", " + Country(cc)
 }
 

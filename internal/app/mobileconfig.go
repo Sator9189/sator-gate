@@ -74,16 +74,21 @@ func resolveDNSSpec(opts MobileConfigOptions) (dnsPresetSpec, error) {
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 			return dnsPresetSpec{}, errors.New("некорректный URL DoH: нужен формат https://host/dns-query")
 		}
+		host := u.Hostname()
+		ip, ipErr := netip.ParseAddr(host)
+		if ipErr != nil && !isValidDNSHost(host) {
+			return dnsPresetSpec{}, errors.New("некорректный URL DoH: нужен формат https://host/dns-query")
+		}
 		name := strings.TrimSpace(opts.Name)
 		if name == "" {
-			name = "Smart DNS (" + u.Hostname() + ")"
+			name = "Smart DNS (" + host + ")"
 		}
 		spec := dnsPresetSpec{
 			Name:      name,
 			Protocol:  "HTTPS",
 			ServerURL: u.String(),
 		}
-		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if ipErr == nil {
 			spec.ServerAddresses = []string{ip.String()}
 		}
 		return spec, nil
@@ -254,20 +259,11 @@ func SaveMobileConfig(opts MobileConfigOptions, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := writeExportFileAtomic(dir, "sator-smart-dns.mobileconfig", data); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(dir) == "" {
 		dir = DefaultProfileExportDir()
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, "sator-smart-dns.mobileconfig")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	return path, nil
+	return filepath.Join(dir, "sator-smart-dns.mobileconfig"), nil
 }

@@ -47,19 +47,21 @@ const L = {
     rm_title: "Карта маршрутов (Прямой vs Зарубежный)",
     rm_split_ok: "Разделение / Smart DNS работает",
     rm_split_bad: "Часть ИИ идёт напрямую",
+    rm_partial: "Частично: {ok}/{all}",
     rm_direct: "Обычный трафик (банки, сайты)",
     rm_direct_badge: "Прямой выход",
     rm_via: "Через VPN / Smart DNS",
     rm_allowed: "Разрешённый IP",
+    rm_country_hidden: "Страна {cc} (IP скрыт)",
     rm_bypass: "Идёт напрямую!",
     rm_not_allowed: "Не разрешён",
     rm_noans: "Нет ответа",
     rm_by_country: "по стране (googleapis.com)",
     rm_preview_note: "Показаны текущие замеры. Нажмите «Проверить на утечки» для полного опроса 7 сервисов ИИ и DNS.",
     lk_dns_split_ok: "Системный DNS в домашней стране, маршруты ИИ при этом идут через разрешённый зарубежный IP.",
-    lk_dns_doh_bypass: "Обход Smart DNS (встроенный DoH)",
-    lk_dns_doh_text: "Системный DNS совпадает с домашней страной, а часть маршрутов ИИ идёт напрямую. Проверьте Smart DNS и отключите встроенный DoH в браузере:",
-    lk_dns_doh_memo: "chrome://settings/security → Безопасный DNS может обходить системный Smart DNS",
+    lk_dns_doh_bypass: "Возможен обход Smart DNS",
+    lk_dns_doh_text: "Системный DNS совпадает с домашней страной, а маршруты {svcs} ушли мимо разрешённого выхода. Проверьте привязку IP в Smart DNS и три причины на устройстве:",
+    lk_dns_doh_memo: "1) Безопасный DNS (DoH) в браузере (chrome://settings/security) · 2) IPv6-DNS от роутера · 3) iCloud Private Relay",
     smartdns_ip_t: "Домашний IP сменился:",
     smartdns_ip_d: "если используете Smart DNS с привязкой IP, обновите его в кабинете сервиса.",
     lk_direct: "Программы без прокси", lk_direct_none: "Системный прокси не задан, все программы идут одним путём.",
@@ -143,6 +145,7 @@ const L = {
     dns_prof_sum: "macOS / iOS · DoH / DoT",
     dns_prof_d: "Генерирует локальный файл sator-smart-dns.mobileconfig (com.apple.dnsSettings.managed) и открывает его в Finder. Автоматически ничего не устанавливается, права root не нужны.",
     dns_pre_cf: "Cloudflare DoH", dns_pre_q9: "Quad9 DoH", dns_pre_custom: "Свой DoH / Smart DNS",
+    dns_pub_warn: "Профиль шифрует весь системный DNS для всех доменов и отключает работу обычного Smart DNS на порту 53.",
     dns_url_ph: "https://doh.example.com/dns-query или tls://dns.example.com",
     dns_url_hint: "Подходит для Pereval Pro DoH, ControlD, NextDNS или своего DoH/DoT-адреса.",
     dns_prof_btn: "Сохранить профиль .mobileconfig",
@@ -155,6 +158,8 @@ const L = {
     vps_ip_ph: "203.0.113.10",
     vps_client_l: "Ваш домашний IP (для файрвола)",
     vps_client_ph: "95.165.12.44 или /24",
+    vps_fill_direct: "Подставить прямой IP: {ip}",
+    vps_client_hint: "Укажите ваш домашний IP провайдера (без общего VPN), иначе файрвол не пустит вас к серверу.",
     vps_groups_l: "Группы доменов",
     vps_dom_cnt: "выбрано доменов: {n}",
     vps_kit_btn: "Сохранить комплект для VPS (.zip)",
@@ -217,19 +222,21 @@ const L = {
     rm_title: "Route Map (Direct vs AI Exit)",
     rm_split_ok: "Split tunnel / Smart DNS active",
     rm_split_bad: "Some AI traffic goes direct",
+    rm_partial: "Partial: {ok}/{all}",
     rm_direct: "Regular traffic (banks, sites)",
     rm_direct_badge: "Direct exit",
     rm_via: "Via VPN / Smart DNS",
     rm_allowed: "Allowed IP",
+    rm_country_hidden: "Country {cc} (IP hidden)",
     rm_bypass: "Going direct!",
     rm_not_allowed: "Not allowed",
     rm_noans: "No answer",
     rm_by_country: "by country (googleapis.com)",
     rm_preview_note: "Showing live measurements. Click \"Check for leaks\" for a full check of 7 AI services and DNS.",
     lk_dns_split_ok: "System DNS is in your home country while AI routes go through an allowed foreign IP.",
-    lk_dns_doh_bypass: "Smart DNS bypass (browser DoH)",
-    lk_dns_doh_text: "System DNS matches your home country while some AI routes go direct. Check Smart DNS and disable built-in browser DoH:",
-    lk_dns_doh_memo: "chrome://settings/security → Secure DNS can bypass system Smart DNS",
+    lk_dns_doh_bypass: "Possible Smart DNS bypass",
+    lk_dns_doh_text: "System DNS matches your home country while routes {svcs} bypassed the allowed exit. Check Smart DNS IP binding and three client-side causes:",
+    lk_dns_doh_memo: "1) Browser Secure DNS / DoH (chrome://settings/security) · 2) Router IPv6 DNS · 3) iCloud Private Relay",
     smartdns_ip_t: "Home IP changed:",
     smartdns_ip_d: "if you use IP-bound Smart DNS, update your IP in the service dashboard.",
     lk_direct: "Programs without the proxy", lk_direct_none: "No system proxy, all programs take the same way.",
@@ -313,6 +320,7 @@ const L = {
     dns_prof_sum: "macOS / iOS · DoH / DoT",
     dns_prof_d: "Generates a local sator-smart-dns.mobileconfig file (com.apple.dnsSettings.managed) and reveals it in Finder. Nothing is installed automatically and no root access is needed.",
     dns_pre_cf: "Cloudflare DoH", dns_pre_q9: "Quad9 DoH", dns_pre_custom: "Custom DoH / Smart DNS",
+    dns_pub_warn: "This profile encrypts system-wide DNS for all domains and disables plain port-53 Smart DNS.",
     dns_url_ph: "https://doh.example.com/dns-query or tls://dns.example.com",
     dns_url_hint: "Works with Pereval Pro DoH, ControlD, NextDNS, or your own DoH/DoT endpoint.",
     dns_prof_btn: "Save .mobileconfig profile",
@@ -325,6 +333,8 @@ const L = {
     vps_ip_ph: "203.0.113.10",
     vps_client_l: "Your home IP (for firewall)",
     vps_client_ph: "95.165.12.44 or /24",
+    vps_fill_direct: "Use direct IP: {ip}",
+    vps_client_hint: "Enter your home ISP IPv4 (without a full-tunnel VPN), otherwise the firewall will block your connection.",
     vps_groups_l: "Domain groups",
     vps_dom_cnt: "{n} domains selected",
     vps_kit_btn: "Save VPS kit (.zip)",
@@ -389,7 +399,7 @@ let openRule = null; // app id whose rule editor is open
 let procsOpen = false, procsLoading = false, procsItems = [];
 let advOpen = false;
 let dnsProfOpen = false;
-let dnsPreset = "cloudflare";
+let dnsPreset = "custom";
 let dnsCustomUrl = "";
 let dnsSavedPath = "";
 let vpsKitOpen = false;
@@ -439,6 +449,7 @@ function playTestTone() {
   } catch (_) {}
 }
 const RISK_CCS = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU", "VE"]);
+const GEO_BLOCKED_AI_CCS = new Set(["RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU"]);
 const t = (k) => (L[S?.lang] || L.ru)[k] || L.en[k] || k;
 
 async function api(op, data = {}) {
@@ -741,12 +752,17 @@ function overview() {
     const okRts = rts.filter(routeOK);
     const failedNames = rts.filter((r) => !routeOK(r)).map((r) => routeLabel(r.service));
     const ips = [...new Set(okRts.filter((r) => r.ip).map((r) => r.ip))];
-    if (S.reason === "route" || ips.length > 1) {
-      const badRts = okRts.filter((r) => (r.ip && S.ip && r.ip !== S.ip) || (!r.ip && r.country && S.country?.code && r.country !== S.country.code));
+    const routeAllowed = (r) => r.ip
+      ? ipAllowedInState(r.ip, r.country)
+      : evalCountryOnlyInState(r.country, S.splitMode ? (S.directCountry?.code || "") : "").allowed;
+    const unallowedRts = S.network ? [] : okRts.filter((r) => !routeAllowed(r));
+    if (S.reason === "route" || unallowedRts.length || (!S.splitMode && ips.length > 1)) {
+      const diffRts = okRts.filter((r) => (r.ip && S.ip && r.ip !== S.ip) || (!r.ip && r.country && S.country?.code && r.country !== S.country.code));
+      const badRts = unallowedRts.length ? unallowedRts : diffRts;
       const pick = badRts[0] || okRts[0];
       const badRouteVal = pick ? (pick.ip ? maskIP(pick.ip) : pick.country || t("lk_noans")) : t("lk_noans");
       const badNames = (badRts.length ? badRts : okRts).map((r) => routeLabel(r.service));
-      const badSummary = ips.length > 1 && !badRts.length
+      const badSummary = !unallowedRts.length && ips.length > 1
         ? `${t("cp_rt_split")}: ${badNames.join(", ")}`
         : `${t("cp_rt_bypass")}: ${badNames.join(", ")}`;
       cps.push(cp("blocked", t("cp_routes"), esc(badRouteVal), esc(badSummary)));
@@ -754,7 +770,9 @@ function overview() {
       if (okRts.length === 0) cps.push(cp("frozen", t("cp_routes"), t("lk_noans")));
       else cps.push(cp("frozen", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), esc(`${t("cp_rt_silent")}: ${failedNames.join(", ")}`)));
     } else {
-      const cc = okRts[0]?.country ? `${esc(okRts[0].country)} · ${t("cp_rt_single")}` : "";
+      const ccs = [...new Set(okRts.map((r) => r.country).filter(Boolean))];
+      const exitKind = ips.length > 1 ? t("cp_rt_split") : t("cp_rt_single");
+      const cc = ccs.length > 1 ? `${esc(ccs.join(", "))} · ${exitKind}` : ccs.length === 1 ? `${esc(ccs[0])} · ${exitKind}` : "";
       cps.push(cp("ok", t("cp_routes"), esc(t("cp_rt_via").replace("{ok}", okRts.length).replace("{all}", rts.length)), cc));
     }
   }
@@ -1148,7 +1166,7 @@ function settings() {
             <input id="dnsProfUrl" value="${esc(dnsCustomUrl)}" placeholder="${esc(t("dns_url_ph"))}" autocomplete="off">
           </div>
           <div class="custom-hint">${t("dns_url_hint")}</div>
-        </div>` : ""}
+        </div>` : `<div class="dns-pub-warn">${esc(t("dns_pub_warn"))}</div>`}
         <div class="dns-prof-acts">
           <button type="button" class="btn primary" id="dnsProfSave">${t("dns_prof_btn")}</button>
           ${dnsSavedPath ? `<span class="dns-saved mono">${esc(t("dns_prof_saved"))} ${esc(dnsSavedPath)}</span>` : ""}
@@ -1197,10 +1215,11 @@ function vpsKitBlock() {
   if (vpsSelected === null) {
     vpsSelected = new Set(groups.filter((g) => g.default).map((g) => g.id));
   }
-  if (!vpsClientIpTouched) {
-    const suggested = S.directIp || (!S.offline && S.ip && !S.ip.includes(":") ? S.ip : "");
-    if (suggested) vpsClientIp = suggested;
-  }
+  const leakDirect = (S.leaks?.report?.direct || []).find((a) => !a.error && a.ip && !a.ip.includes(":"))?.ip || "";
+  const directCandidate = (S.directIp && !S.directIp.includes(":") && (S.directIp !== S.ip || (S.splitMode && !S.allowedNow)))
+    ? S.directIp
+    : (leakDirect && leakDirect !== S.ip ? leakDirect : "");
+  const showDirectChip = !!directCandidate && vpsClientIp.trim() !== directCandidate;
   const domSet = new Set();
   for (const g of groups) {
     if (vpsSelected.has(g.id)) {
@@ -1224,10 +1243,12 @@ function vpsKitBlock() {
           <span class="k">${t("vps_ip_l")}</span>
           <input id="vpsIpInput" value="${esc(vpsIp)}" placeholder="${esc(t("vps_ip_ph"))}" autocomplete="off">
         </label>
-        <label class="vps-field">
-          <span class="k">${t("vps_client_l")}</span>
+        <div class="vps-field">
+          <label class="k" for="vpsClientIpInput">${t("vps_client_l")}</label>
           <input id="vpsClientIpInput" value="${esc(vpsClientIp)}" placeholder="${esc(t("vps_client_ph"))}" autocomplete="off">
-        </label>
+          ${showDirectChip ? `<div><button type="button" class="vps-ip-chip mono" data-fillclientip="${esc(directCandidate)}">${esc(t("vps_fill_direct").replace("{ip}", maskIP(directCandidate)))}</button></div>` : ""}
+          <div class="vps-client-hint">${t("vps_client_hint")}</div>
+        </div>
       </div>
       <div class="vps-grp-head">
         <span class="k">${t("vps_groups_l")}</span>
@@ -1275,7 +1296,7 @@ function leakFindings(r) {
     const firstWithIP = rts.find((a) => a.ip) || rts[0];
     if (!rts.length) out.push(["warn", t("lk_routes"), t("lk_routes_none")]);
     else if (rts.some((a) => !a.allowed)) out.push(["bad", t("lk_routes"), `${addr(rts.find((a) => !a.allowed))}. ${t("lk_routes_bad")}`]);
-    else if (rips.length > 1) out.push(["warn", t("lk_routes"), `${t("lk_routes_split")} ${rips.map((ip) => addr(rts.find((a) => a.ip === ip))).join(", ")}`]);
+    else if (rips.length > 1) out.push([r.splitMode ? "info" : "warn", t("lk_routes"), `${t("lk_routes_split")} ${rips.map((ip) => addr(rts.find((a) => a.ip === ip))).join(", ")}`]);
     else if (rts.length < r.routes.length) out.push(["warn", t("lk_routes"), `${addr(firstWithIP)}. ${t("lk_routes_partial")} (${rts.length}/${r.routes.length})`]);
     else out.push(["ok", t("lk_routes"), `${addr(firstWithIP)}. ${t("lk_routes_ok")}`]);
   }
@@ -1306,14 +1327,16 @@ function leakFindings(r) {
   const directList = r.proxy && (r.direct || []).some((a) => !a.error) ? r.direct : r.v4;
   const directAns = (directList || []).find((a) => !a.error);
   const okRts = (r.routes || []).filter(routeOK);
-  const directBadRoute = r.splitMode && okRts.some((rt) => !rt.allowed || (directAns && rt.ip && rt.ip === directAns.ip && !rt.allowed));
+  const badRts = okRts.filter((rt) => !rt.allowed);
+  const directBadRoute = r.splitMode && badRts.length > 0;
 
   if (!r.dns) out.push(["info", t("lk_dns"), t("lk_dns_none")]);
   else if (!r.dns.country) out.push(["info", t("lk_dns"), `<b class="selectable">${esc(maskIP(r.dns.ip))}</b>. ${t("lk_dns_nocc")}`]);
   else if (r.splitMode) {
     const homeCC = directAns?.country || "";
     if (homeCC && r.dns.country === homeCC && directBadRoute) {
-      out.push(["warn", t("lk_dns_doh_bypass"), `${addr(r.dns)}. ${t("lk_dns_doh_text")}<div class="leak-memo mono">${esc(t("lk_dns_doh_memo"))}</div>`]);
+      const bypassedSvcs = [...new Set(badRts.map((rt) => routeLabel(rt.service)))].join(", ");
+      out.push(["warn", t("lk_dns_doh_bypass"), `${addr(r.dns)}. ${t("lk_dns_doh_text").replace("{svcs}", `<b>${esc(bypassedSvcs)}</b>`)}<div class="leak-memo mono">${esc(t("lk_dns_doh_memo"))}</div>`]);
     } else if (homeCC && r.dns.country === homeCC) {
       out.push(["info", t("lk_dns"), `${addr(r.dns)}. ${t("lk_dns_split_ok")}`]);
     } else {
@@ -1336,6 +1359,17 @@ function ipAllowedInState(ip, cc) {
   if (cc && (S.allow?.countries || []).some((c) => c.code === cc)) return true;
   if (ip && (S.allow?.ips || []).some((e) => ipMatchesEntry(ip, e))) return true;
   return false;
+}
+
+function evalCountryOnlyInState(cc, directCC) {
+  const code = String(cc || "").toUpperCase();
+  if (!code) return { allowed: false, unverifiedIp: false };
+  const explicit = !!S.network || (S.allow?.countries || []).some((c) => c.code === code);
+  if (explicit) return { allowed: true, unverifiedIp: false };
+  if ((directCC && code === String(directCC).toUpperCase()) || GEO_BLOCKED_AI_CCS.has(code)) {
+    return { allowed: false, unverifiedIp: false };
+  }
+  return { allowed: true, unverifiedIp: true };
 }
 
 function routeMapCard(report) {
@@ -1363,14 +1397,23 @@ function routeMapCard(report) {
     }
     routes = (S.routes || []).map((rt) => {
       const ok = routeOK(rt);
-      const allowed = ok
-        ? (rt.ip ? ipAllowedInState(rt.ip, rt.country) : (ipAllowedInState("", rt.country) || (!!S.allowedNow && !!S.country?.code && rt.country === S.country.code)))
-        : false;
+      let allowed = false;
+      let unverifiedIp = false;
+      if (ok) {
+        if (rt.ip) {
+          allowed = ipAllowedInState(rt.ip, rt.country);
+        } else {
+          const ev = evalCountryOnlyInState(rt.country, S.splitMode ? directCC : "");
+          allowed = ev.allowed;
+          unverifiedIp = ev.unverifiedIp;
+        }
+      }
       return {
         service: rt.service,
         ip: rt.ip,
         country: rt.country,
         countryOnly: !!rt.countryOnly,
+        unverifiedIp,
         error: !ok,
         allowed,
       };
@@ -1380,16 +1423,20 @@ function routeMapCard(report) {
   if (!directIP && !routes.length) return "";
 
   const okRoutes = routes.filter(routeOK);
-  const splitWorking = splitMode && !!directIP && okRoutes.length > 0 && okRoutes.every((rt) =>
+  const allOkAllowedDiff = okRoutes.length > 0 && okRoutes.every((rt) =>
     rt.allowed && (rt.ip ? rt.ip !== directIP : (!directCC || rt.country !== directCC))
   );
+  const splitWorking = splitMode && !!directIP && routes.length > 0 && okRoutes.length === routes.length && allOkAllowedDiff;
   const splitHasBypass = splitMode && okRoutes.some((rt) => !rt.allowed);
+  const splitPartial = !splitHasBypass && routes.length > 0 && okRoutes.length > 0 && okRoutes.length < routes.length;
 
   let headBadge = "";
-  if (splitWorking) {
-    headBadge = `<span class="badge ok">${esc(t("rm_split_ok"))}</span>`;
-  } else if (splitHasBypass) {
+  if (splitHasBypass) {
     headBadge = `<span class="badge blocked">${esc(t("rm_split_bad"))}</span>`;
+  } else if (splitWorking) {
+    headBadge = `<span class="badge ok">${esc(t("rm_split_ok"))}</span>`;
+  } else if (splitPartial) {
+    headBadge = `<span class="badge frozen">${esc(t("rm_partial").replace("{ok}", okRoutes.length).replace("{all}", routes.length))}</span>`;
   }
 
   const directRow = `<div class="rm-row rm-direct${splitWorking ? " rm-split-ok" : ""}">
@@ -1408,14 +1455,17 @@ function routeMapCard(report) {
       const sameAsDirect = rt.ip
         ? (!!directIP && rt.ip === directIP)
         : (!!directCC && rt.country === directCC);
-      if (splitMode) {
+      if (rt.unverifiedIp) {
+        stCls = "frozen";
+        stTxt = t("rm_country_hidden").replace("{cc}", rt.country || "?");
+      } else if (splitMode) {
         if (rt.allowed && !sameAsDirect) {
           stCls = "ok";
           stTxt = t("rm_via");
         } else if (rt.allowed) {
           stCls = "ok";
           stTxt = t("rm_allowed");
-        } else if (sameAsDirect) {
+        } else if (sameAsDirect || rt.countryOnly) {
           stCls = "blocked";
           stTxt = t("rm_bypass");
         } else {
@@ -1625,7 +1675,7 @@ async function loadProcs() {
 }
 
 document.addEventListener("click", async (e) => {
-  const el = e.target.closest("[data-do],[data-op],[data-url],[data-go],[data-mode],[data-dnspreset],[data-vpsgroup],[data-neverclose],[data-pausemin],[data-rule],[data-initrule],[data-procname],[data-addcbtn],[data-addipbtn],[data-rename],#cAdd,#trustBtn,#tgSave,#tgDetect,#dnsProfSave,#vpsKitSave");
+  const el = e.target.closest("[data-do],[data-op],[data-url],[data-go],[data-mode],[data-dnspreset],[data-vpsgroup],[data-fillclientip],[data-neverclose],[data-pausemin],[data-rule],[data-initrule],[data-procname],[data-addcbtn],[data-addipbtn],[data-rename],#cAdd,#trustBtn,#tgSave,#tgDetect,#dnsProfSave,#vpsKitSave");
   if (!el) {
     if (pauseMenuOpen && !e.target.closest(".pause-wrap")) { pauseMenuOpen = false; render(); }
     return;
@@ -1641,6 +1691,13 @@ document.addEventListener("click", async (e) => {
   if (el.dataset.do === "toggle_mask") { toggleIPMask(); render(); return; }
   if (el.dataset.do === "dns_block") {
     if (await api("settings", { settings: { dns_check: "block" } })) toast(t("saved"));
+    return;
+  }
+  if (el.dataset.fillclientip) {
+    vpsClientIp = el.dataset.fillclientip;
+    vpsClientIpTouched = true;
+    vpsSavedMsg = "";
+    render();
     return;
   }
   if (el.dataset.vpsgroup) {
@@ -1665,7 +1722,7 @@ document.addEventListener("click", async (e) => {
       const r = await authFetch("/api/do", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "export_vps_kit", value: vpsIp, app: vpsClientIp, groups }),
+        body: JSON.stringify({ op: "export_vps_kit", vpsIp, clientIp: vpsClientIp, groups }),
       }, 15000);
       const j = await r.json().catch(() => ({}));
       if (!r.ok || !j.path) {
@@ -1699,7 +1756,7 @@ document.addEventListener("click", async (e) => {
       const r = await authFetch("/api/do", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "export_mobileconfig", app: dnsPreset, value: dnsPreset === "custom" ? dnsCustomUrl : "" }),
+        body: JSON.stringify({ op: "export_mobileconfig", preset: dnsPreset, serverUrl: dnsPreset === "custom" ? dnsCustomUrl : "" }),
       }, 15000);
       const j = await r.json().catch(() => ({}));
       if (!r.ok || !j.path) {

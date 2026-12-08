@@ -444,14 +444,19 @@ func TestServerExportMobileConfigAndDirectIPChangedState(t *testing.T) {
 		return r, m
 	}
 
-	// 1. Cloudflare preset saves file and calls RevealFunc.
-	r, m := post(`{"op":"export_mobileconfig","app":"cloudflare","value":""}`)
+	// 1. Explicit fields (`preset`, `serverUrl`) and legacy fallback (`app`, `value`) both work.
+	r, m := post(`{"op":"export_mobileconfig","preset":"cloudflare","serverUrl":""}`)
 	if r.StatusCode != 200 || m["ok"] != true || revealed == "" || m["path"] != revealed {
-		t.Fatalf("export_mobileconfig preset failed: status=%d resp=%+v revealed=%q", r.StatusCode, m, revealed)
+		t.Fatalf("export_mobileconfig explicit fields failed: status=%d resp=%+v revealed=%q", r.StatusCode, m, revealed)
+	}
+	revealed = ""
+	rLegacy, mLegacy := post(`{"op":"export_mobileconfig","app":"quad9","value":""}`)
+	if rLegacy.StatusCode != 200 || mLegacy["ok"] != true || revealed == "" {
+		t.Fatalf("export_mobileconfig legacy fallback failed: status=%d resp=%+v", rLegacy.StatusCode, mLegacy)
 	}
 
 	// 2. Invalid custom URL rejected with 400.
-	rBad, _ := post(`{"op":"export_mobileconfig","app":"custom","value":"http://plain.example"}`)
+	rBad, _ := post(`{"op":"export_mobileconfig","preset":"custom","serverUrl":"http://plain.example"}`)
 	if rBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for plain http DoH, got %d", rBad.StatusCode)
 	}
@@ -486,14 +491,19 @@ func TestServerExportMobileConfigAndDirectIPChangedState(t *testing.T) {
 		t.Fatalf("expected 8 vpsGroups in /api/state, got %#v", st["vpsGroups"])
 	}
 
-	// 4. export_vps_kit saves ZIP and reveals it; missing client IP is rejected with 400.
+	// 4. export_vps_kit supports explicit (`vpsIp`, `clientIp`) and legacy (`value`, `app`) fields; missing client IP is rejected with 400.
 	revealed = ""
-	rVPSBad, _ := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"","groups":["claude"]}`)
+	rVPSBad, _ := post(`{"op":"export_vps_kit","vpsIp":"203.0.113.10","clientIp":"","groups":["claude"]}`)
 	if rVPSBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when client IP missing for VPS firewall, got %d", rVPSBad.StatusCode)
 	}
-	rVPS, mVPS := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"95.165.12.44","groups":["claude","cursor","google_ai"]}`)
+	rVPS, mVPS := post(`{"op":"export_vps_kit","vpsIp":"203.0.113.10","clientIp":"95.165.12.44","groups":["claude","cursor","google_ai"]}`)
 	if rVPS.StatusCode != 200 || mVPS["ok"] != true || revealed == "" || mVPS["path"] != revealed {
-		t.Fatalf("export_vps_kit failed: status=%d resp=%+v revealed=%q", rVPS.StatusCode, mVPS, revealed)
+		t.Fatalf("export_vps_kit explicit fields failed: status=%d resp=%+v revealed=%q", rVPS.StatusCode, mVPS, revealed)
+	}
+	revealed = ""
+	rVPSLegacy, mVPSLegacy := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"95.165.12.44","groups":["claude"]}`)
+	if rVPSLegacy.StatusCode != 200 || mVPSLegacy["ok"] != true || revealed == "" {
+		t.Fatalf("export_vps_kit legacy fallback failed: status=%d resp=%+v", rVPSLegacy.StatusCode, mVPSLegacy)
 	}
 }

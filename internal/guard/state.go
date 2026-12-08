@@ -27,8 +27,8 @@ const (
 	EvUnpaused
 	EvAllowedIP
 	EvAllowedCountry
-	EvDNSLeak // DNS resolver is elsewhere than the VPN (dns_check: warn)
-	EvTrusted // on a trusted network (or it was just added)
+	EvDNSLeak   // DNS resolver is elsewhere than the VPN (dns_check: warn)
+	EvTrusted   // on a trusted network (or it was just added)
 	EvIntelWarn // IP reputation or timezone warning (ip_intel_mode: warn)
 )
 
@@ -39,19 +39,19 @@ type FrozenPID struct {
 }
 
 type Event struct {
-	At                                time.Time
-	Kind                              EventKind
-	Reason                            Reason
-	IP, Country                       string
-	IP6, Country6                     string
-	Others                            []string
-	DNS, DNSCountry                   string
+	At                                  time.Time
+	Kind                                EventKind
+	Reason                              Reason
+	IP, Country                         string
+	IP6, Country6                       string
+	Others                              []string
+	DNS, DNSCountry                     string
 	RouteService, RouteIP, RouteCountry string
-	Intel                             IntelInfo
-	Network                           string
-	Apps                              []string
-	Dur                               time.Duration
-	Notify                            bool // worth a system notification, not just a line in the history
+	Intel                               IntelInfo
+	Network                             string
+	Apps                                []string
+	Dur                                 time.Duration
+	Notify                              bool // worth a system notification, not just a line in the history
 }
 
 // GroupState is one set of apps sharing rules, for the panel.
@@ -89,7 +89,7 @@ type Snapshot struct {
 	AllowedNow              bool          // the shared rules allow the current network
 	GraceLeft               time.Duration // shortest time until apps are closed
 	PausedUntil             time.Time     // zero if not paused
-	Running                 []procs.Proc      // protected apps' processes right now
+	Running                 []procs.Proc  // protected apps' processes right now
 	Frozen                  int
 	FrozenPIDs              []FrozenPID       // processes stopped by SATOR Gate itself
 	FrozenApps              map[string]bool   // AppIDs that have at least one actually frozen process

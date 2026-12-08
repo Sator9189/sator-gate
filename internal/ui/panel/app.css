@@ -578,7 +578,7 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
   padding: 10px 12px; border-radius: 12px; background: var(--cell-2);
   box-shadow: 0 0 0 1px var(--line) inset; min-width: 0;
 }
-.trust-cell .k { display: flex; align-items: center; gap: 7px; }
+.trust-cell .k { display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .trust-cell .k::before { content: ""; width: 7px; height: 7px; flex: none; background: var(--gray); }
 .trust-cell.ok .k::before { background: var(--ok); }
 .trust-cell.warn .k::before { background: var(--warn); }
@@ -614,17 +614,31 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
 .dns-prof-body { padding: 4px 16px 16px; border-top: 1px solid var(--line); padding-top: 14px; }
 .dns-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 .dns-custom-wrap { margin-bottom: 12px; }
+.dns-pub-warn {
+  margin-bottom: 12px; padding: 9px 12px; border-radius: 10px;
+  background: var(--tint-apricot); color: var(--tint-apricot-ink);
+  font-size: 12.5px; line-height: 1.45;
+}
 .dns-prof-acts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .dns-saved { font-size: 12px; color: var(--ok-ink); word-break: break-all; }
 
 /* ---------- VPS Smart DNS kit builder ---------- */
 .vps-details { margin-top: 0; border-top: 1px solid var(--line); }
-.vps-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+.vps-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; margin-bottom: 14px; }
 .vps-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .vps-field input {
   border: 0; background: var(--soft); border-radius: 12px; padding: 9px 12px; min-width: 0;
   font-family: var(--mono); font-size: 13px;
 }
+.vps-ip-chip {
+  border: 0; border-radius: 999px; padding: 4px 10px; cursor: pointer;
+  background: var(--tint-sky); color: var(--tint-sky-ink);
+  font-size: 12px; font-weight: 600; line-height: 1.3;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-ink) 26%, transparent) inset;
+  transition: filter .15s;
+}
+.vps-ip-chip:hover { filter: brightness(0.97); }
+.vps-client-hint { font-size: 12px; line-height: 1.4; color: var(--muted); }
 .vps-grp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 .vps-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
 .vps-grp {

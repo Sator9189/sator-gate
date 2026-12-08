@@ -17,9 +17,10 @@
 
 ## Возможности (`v0.3.0`)
 
-1. **Обычный VPN и раздельный туннель (`split_mode`):**
+1. **Обычный VPN, раздельный туннель и Smart DNS (`split_mode`):**
    - В обычном режиме проверяются внешний IPv4, IPv6, утечки DNS и маршруты к ИИ.
-   - В режиме раздельного туннеля (`Happ`, `Clash Verge`) обычные сайты и банки идут напрямую, а защита строится строго по маршрутам к ИИ (`Claude`, `ChatGPT`, `Perplexity`, плюс `Kimi` и `Grok` при включении соответствующих программ).
+   - В режиме «Раздельный туннель / Smart DNS» (`Happ`, `Clash Verge`, `Pereval`, свой VPS) обычные сайты и банки идут напрямую, а защита строится по маршрутам к ИИ (`Claude`, `ChatGPT`, `Cursor`, `Antigravity`, `Perplexity`, `Kimi` и `Grok`), с подсказкой при смене домашнего IP и наглядной «Картой маршрутов» на экране «Проверка».
+   - В разделе «Сеть и Smart DNS / DoH» доступны локальный генератор профилей шифрованного DNS `.mobileconfig` (DoH/DoT для macOS и iOS) и локальный конструктор комплекта `sniproxy` + `dnsmasq` + `UFW` для личного VPS (без подключения по SSH).
 2. **Индекс доверия IP для ИИ (`0-100`):**
    - На экране «Проверка» и в КПП на главном экране показывается оценка качества текущего выхода по открытым базам репутации (`ipapi.is` с откатом на `ipwho.is` / `ipapi.co` / `ipinfo.io`, с локальным кэшем).
    - Учитываются 6 факторов: тип сети (домашний/мобильный ISP против датацентра), анонимайзеры (VPN / прокси / Tor), жалобы (`abuse`), юрисдикция для ИИ, совпадение часового пояса компьютера со страной IP и согласованность маршрутов + WebRTC.
@@ -56,10 +57,10 @@
 |---|---|---|
 | Внешний IPv4 | `api.ipify.org`, `ipv4.icanhazip.com`, `v4.ident.me`, `checkip.amazonaws.com`, `ipinfo.io` | Периодическая проверка (настраивается в `ip_services`) |
 | Внешний IPv6 | `api6.ipify.org`, `ipv6.icanhazip.com`, `v6.ident.me` | При `check_ipv6: true` и выключенном `split_mode` |
-| Маршруты ИИ | `claude.ai`, `chatgpt.com`, `www.perplexity.ai`, при активных приложениях `kimi.moonshot.cn`, `grok.com` (`/cdn-cgi/trace`) | При `route_check: true` или `split_mode: true` |
+| Маршруты ИИ | `claude.ai`, `chatgpt.com`, `downloads.cursor.com`, `www.perplexity.ai`, `www.kimi.com`, `grok.com` (`/cdn-cgi/trace`), `clientservices.googleapis.com` (`HEAD`, чтение кода страны `X-Country` для `Antigravity`) | В фоне при `route_check: true` или `split_mode: true` опрашиваются только точки включённых приложений; на экране «Проверка» по кнопке опрашиваются все 7 точек |
 | Страна IP | `ipinfo.io`, `ipapi.co`, `api.country.is` (IP передаётся в URL) | При появлении нового IP (кэшируется) |
 | Репутация IP, ASN, пояс | `api.ipapi.is`, откат на `ipwho.is`, `ipapi.co`, `ipinfo.io` (IP передаётся в URL) | При `ip_intel_check: true` (кэшируется) |
-| DNS-резолвер | `whoami.akamai.net` | При `dns_check != off` и выключенном `split_mode` |
+| DNS-резолвер | `whoami.akamai.net` | В фоне при `dns_check != off` и выключенном `split_mode`; на экране «Проверка» по кнопке вызывается всегда, включая `split_mode: true` |
 | WebRTC-тест (расширение) | `stun.l.google.com` | Только по нажатию кнопки проверки в расширении |
 | Уведомления | `api.telegram.org` | Только если пользователь настроил своего бота |
 

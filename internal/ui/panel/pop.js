@@ -379,8 +379,9 @@ function hero() {
   if (S.network) tags.push(`<span class="tag good">${t("trusted")}: ${esc(S.network)}</span>`);
   if (S.splitMode) {
     const dir = S.directCountry ? `${esc(S.directCountry.code)}` : S.directIp ? esc(maskIP(S.directIp)) : "";
-    tags.push(`<span class="tag good">${t("split_tag")}${dir ? ` · ${t("direct_l")}: ${dir}` : ""}</span>`);
-    if (S.directIpChanged) tags.push(`<span class="tag warn">${t("smartdns_ip_changed")}</span>`);
+    const splitCls = S.allowedNow && !S.offline ? "tag good" : "tag";
+    tags.push(`<span class="${splitCls}">${t("split_tag")}${dir ? ` · ${t("direct_l")}: ${dir}` : ""}</span>`);
+    if (S.directIpChanged) tags.push(`<span class="tag warn wide">${t("smartdns_ip_changed")}</span>`);
   }
   if (!S.splitMode && S.settings.check_ipv6 && !S.offline && S.ip) {
     if (!S.ip6) tags.push(S.ip6Failed ? `<span class="tag">${t("v6_unverified")}</span>` : `<span class="tag good">${t("v6_none")}</span>`);
