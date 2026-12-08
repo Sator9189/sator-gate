@@ -3,11 +3,11 @@ package app
 import (
 	"context"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/guard"
 	"github.com/sator/sator-gate/internal/netwatch"
 )
 
@@ -39,14 +39,6 @@ type LeakIP struct {
 	UnverifiedIP bool   `json:"unverifiedIp,omitempty"`
 	Allowed      bool   `json:"allowed"`
 	Error        bool   `json:"error,omitempty"`
-}
-
-func isGeoBlockedAILeakCountry(cc string) bool {
-	switch strings.ToUpper(strings.TrimSpace(cc)) {
-	case "RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU":
-		return true
-	}
-	return false
 }
 
 type leakDeps struct {
@@ -162,22 +154,19 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 
 	wg.Wait()
 
-	// Hybrid evaluation for CountryOnly AI routes (Google / Antigravity X-Country):
-	// - Explicitly allowed country rule -> Allowed=true, UnverifiedIP=false (green).
-	// - Matches unallowed home/direct country or geo-blocked AI country -> Allowed=false (red leak).
-	// - Foreign non-leaking country without an explicit country rule (e.g. IP-only allowlist
-	//   or diverging NL vs DE geo-IP database) -> Allowed=true, UnverifiedIP=true (honest amber badge).
+	// Use the exact same CountryOnly evaluator and inputs as Guard: direct/home country
+	// is supplied only in SplitMode (where Guard also measures DirectCountry).
 	homeCC := ""
-	directPool := r.V4
-	if r.Proxy != "" && len(r.Direct) > 0 {
-		for _, dAns := range r.Direct {
-			if !dAns.Error && dAns.Country != "" {
-				directPool = r.Direct
-				break
+	if cfg.SplitMode {
+		directPool := r.V4
+		if r.Proxy != "" && len(r.Direct) > 0 {
+			for _, dAns := range r.Direct {
+				if !dAns.Error && dAns.Country != "" {
+					directPool = r.Direct
+					break
+				}
 			}
 		}
-	}
-	if cfg.SplitMode || r.Proxy != "" {
 		for _, a := range directPool {
 			if !a.Error && a.Country != "" {
 				homeCC = a.Country
@@ -190,18 +179,7 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 		if rt.Error || !rt.CountryOnly || rt.Country == "" {
 			continue
 		}
-		if cfg.Allow.MatchesCountry(rt.Country) {
-			rt.Allowed = true
-			rt.UnverifiedIP = false
-			continue
-		}
-		if (homeCC != "" && strings.EqualFold(rt.Country, homeCC)) || isGeoBlockedAILeakCountry(rt.Country) {
-			rt.Allowed = false
-			rt.UnverifiedIP = false
-			continue
-		}
-		rt.Allowed = true
-		rt.UnverifiedIP = true
+		rt.Allowed, rt.UnverifiedIP = guard.EvalCountryOnlyRoute(cfg.Allow, rt.Country, homeCC)
 	}
 
 	if cfg.IPIntelCheck {

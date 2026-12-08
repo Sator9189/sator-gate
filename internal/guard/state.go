@@ -154,11 +154,18 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		if gr.key == "" {
 			s.AllowedNow = g.ip != "" && !g.offline && g.verdict(gr) == NoReason
 		}
+		if gr.key == "" && len(gr.tgts) == 0 && len(g.groups) > 1 {
+			s.Groups = append(s.Groups, gs)
+			continue
+		}
 		if first || worse(gr.status, s.Status) || (gr.status == Suspect && s.Status == Suspect && gs.GraceLeft < s.GraceLeft) {
 			s.Status, s.Reason, s.GraceLeft = gr.status, gr.reason, gs.GraceLeft
 			first = false
 		}
 		s.Groups = append(s.Groups, gs)
+	}
+	if len(g.groups) > 1 && len(g.groups[0].tgts) == 0 {
+		s.AllowedNow = g.ip != "" && !g.offline && s.Status == OK
 	}
 	if g.cfg.SplitMode && g.directIPChanged && !s.AllowedNow && !s.Paused() {
 		s.DirectIPChanged = true

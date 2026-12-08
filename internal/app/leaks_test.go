@@ -142,4 +142,44 @@ func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	if repLeak.Routes[3].Allowed || repLeak.Routes[3].UnverifiedIP {
 		t.Fatalf("expected Antigravity RU leak to be Allowed=false, UnverifiedIP=false, got %+v", repLeak.Routes[3])
 	}
+
+	// Regular VPN mode with system proxy (SplitMode=false) and IP-only allowlist:
+	// when direct egress and Antigravity both report FR (non-geoblocked foreign country),
+	// CheckLeaks must match Guard and treat Antigravity as Allowed=true, UnverifiedIP=true (no false red leak).
+	cfgRegProxy := config.Default()
+	cfgRegProxy.SplitMode = false
+	cfgRegProxy.IPIntelCheck = false
+	cfgRegProxy.Allow = config.Allow{IPs: []string{"64.49.12.139"}}
+	proxyU, _ := url.Parse("http://127.0.0.1:7890")
+	repReg := checkLeaksWith(context.Background(), cfgRegProxy, leakDeps{
+		systemProxy: func() *url.URL { return proxyU },
+		eachService: func(_ context.Context, services []string, _ time.Duration, _, direct bool) []netwatch.Answer {
+			if direct {
+				return []netwatch.Answer{{Service: services[0], IP: "51.158.10.20"}} // FR direct
+			}
+			return []netwatch.Answer{{Service: services[0], IP: "64.49.12.139"}} // US via proxy
+		},
+		checkRoutes: func(_ context.Context, targets []netwatch.RouteTarget, _ time.Duration) []netwatch.RouteCheck {
+			out := make([]netwatch.RouteCheck, len(targets))
+			for i, tgt := range targets {
+				if tgt.CountryOnly {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, Country: "FR", CountryOnly: true}
+				} else {
+					out[i] = netwatch.RouteCheck{Service: tgt.Service, IP: "64.49.12.139", Country: "US"}
+				}
+			}
+			return out
+		},
+		dnsResolver: func(context.Context) string { return "64.49.12.1" },
+		country: func(_ context.Context, ip string, _ time.Duration) string {
+			if ip == "51.158.10.20" {
+				return "FR"
+			}
+			return "US"
+		},
+		lookupIntel: func(_ context.Context, _ string, _ time.Duration) netwatch.IPIntel { return netwatch.IPIntel{} },
+	})
+	if !repReg.Routes[3].Allowed || !repReg.Routes[3].UnverifiedIP {
+		t.Fatalf("expected regular VPN mode CheckLeaks to match Guard on FR CountryOnly (Allowed=true, UnverifiedIP=true), got %+v", repReg.Routes[3])
+	}
 }

@@ -46,6 +46,7 @@ const L = {
     lk_routes: "Маршруты ИИ", lk_routes_ok: "Все ИИ-сервисы видят один разрешённый адрес.", lk_routes_partial: "Ответили не все маршруты ИИ: часть сервисов недоступна.", lk_routes_split: "ИИ-сервисы видят разные адреса: проверьте правила маршрутизации.", lk_routes_bad: "Часть ИИ-запросов идёт мимо разрешённого VPN.", lk_routes_none: "Не удалось проверить маршруты к ИИ-сервисам.",
     rm_title: "Карта маршрутов (Прямой vs Зарубежный)",
     rm_split_ok: "Разделение / Smart DNS работает",
+    rm_split_unverified: "Маршруты активны (IP скрыт: {n})",
     rm_split_bad: "Часть ИИ идёт напрямую",
     rm_partial: "Частично: {ok}/{all}",
     rm_direct: "Обычный трафик (банки, сайты)",
@@ -221,6 +222,7 @@ const L = {
     lk_routes: "AI Routes", lk_routes_ok: "All AI services see the same allowed address.", lk_routes_partial: "Not all AI routes responded: some services could not be verified.", lk_routes_split: "AI services see different addresses: check your split-tunnel routing rules.", lk_routes_bad: "Some AI traffic bypasses the allowed VPN.", lk_routes_none: "Could not reach AI route probes.",
     rm_title: "Route Map (Direct vs AI Exit)",
     rm_split_ok: "Split tunnel / Smart DNS active",
+    rm_split_unverified: "Routes active (IP hidden: {n})",
     rm_split_bad: "Some AI traffic goes direct",
     rm_partial: "Partial: {ok}/{all}",
     rm_direct: "Regular traffic (banks, sites)",
@@ -1423,10 +1425,13 @@ function routeMapCard(report) {
   if (!directIP && !routes.length) return "";
 
   const okRoutes = routes.filter(routeOK);
+  const unverifiedCnt = okRoutes.filter((rt) => rt.unverifiedIp).length;
   const allOkAllowedDiff = okRoutes.length > 0 && okRoutes.every((rt) =>
     rt.allowed && (rt.ip ? rt.ip !== directIP : (!directCC || rt.country !== directCC))
   );
-  const splitWorking = splitMode && !!directIP && routes.length > 0 && okRoutes.length === routes.length && allOkAllowedDiff;
+  const splitAllAnswered = splitMode && !!directIP && routes.length > 0 && okRoutes.length === routes.length && allOkAllowedDiff;
+  const splitWorking = splitAllAnswered && unverifiedCnt === 0;
+  const splitWorkingUnverified = splitAllAnswered && unverifiedCnt > 0;
   const splitHasBypass = splitMode && okRoutes.some((rt) => !rt.allowed);
   const splitPartial = !splitHasBypass && routes.length > 0 && okRoutes.length > 0 && okRoutes.length < routes.length;
 
@@ -1435,6 +1440,8 @@ function routeMapCard(report) {
     headBadge = `<span class="badge blocked">${esc(t("rm_split_bad"))}</span>`;
   } else if (splitWorking) {
     headBadge = `<span class="badge ok">${esc(t("rm_split_ok"))}</span>`;
+  } else if (splitWorkingUnverified) {
+    headBadge = `<span class="badge frozen">${esc(t("rm_split_unverified").replace("{n}", unverifiedCnt))}</span>`;
   } else if (splitPartial) {
     headBadge = `<span class="badge frozen">${esc(t("rm_partial").replace("{ok}", okRoutes.length).replace("{all}", routes.length))}</span>`;
   }

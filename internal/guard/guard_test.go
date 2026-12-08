@@ -1597,3 +1597,78 @@ func TestSplitModeMultiAllowedIPsAndAppListInvalidation(t *testing.T) {
 		t.Fatalf("expected RouteBypass when Cursor exits via unallowed IP, got %v", s.Reason)
 	}
 }
+
+func TestPerAppRulesDistinctAllowedExitsDoNotPauseEachOther(t *testing.T) {
+	codexProc := procs.Proc{PID: 501, Name: "codex", Path: "/usr/local/bin/codex"}
+	h := newHarness(t, "203.0.113.55")
+	h.p.procs = append(h.p.procs, codexProc, cursor)
+
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	c.Apps = []string{"claude", "codex", "cursor"}
+	c.Allow = config.Allow{IPs: []string{"203.0.113.55"}} // shared rule for Cursor
+	c.AppRules = map[string]config.Allow{
+		"claude": {IPs: []string{"64.137.54.87"}}, // IP A only
+		"codex":  {IPs: []string{"64.49.12.139"}}, // IP B only
+	}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// 1. Each app exits via its own allowed IP (Claude -> A, Codex -> B, Cursor -> shared C): ALL three must run!
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		Others:   []string{"203.0.113.55", "64.49.12.139"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "203.0.113.55", Country: "DE"},
+		},
+	})
+	h.want(OK)
+	if h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] || h.p.frozen[cursor.PID] {
+		t.Fatalf("expected all 3 apps running on their own allowed exits, got frozen: claude=%v codex=%v cursor=%v",
+			h.p.frozen[claude.PID], h.p.frozen[codexProc.PID], h.p.frozen[cursor.PID])
+	}
+
+	// 2. Only Claude leaks to an unallowed IP while Codex and Cursor stay on their allowed exits:
+	//    ONLY Claude is paused; Codex and Cursor keep running!
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 1,
+		Others:   []string{"185.12.4.9", "203.0.113.55"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "185.12.4.9", Country: "DE"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "203.0.113.55", Country: "DE"},
+		},
+	})
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] || h.p.frozen[cursor.PID] {
+		t.Fatalf("expected ONLY claude frozen, got frozen: claude=%v codex=%v cursor=%v",
+			h.p.frozen[claude.PID], h.p.frozen[codexProc.PID], h.p.frozen[cursor.PID])
+	}
+
+	// 3. Also verify when ALL enabled apps have their own app_rules (empty shared group):
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"claude", "codex"}
+		cfg.Allow = config.Allow{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		Others:   []string{"64.49.12.139"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	s := h.g.Snapshot(h.now)
+	if s.Status != OK || !s.AllowedNow || h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] {
+		t.Fatalf("expected OK & AllowedNow when all apps have satisfied app_rules, got status=%v allowedNow=%v", s.Status, s.AllowedNow)
+	}
+}

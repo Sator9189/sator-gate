@@ -242,7 +242,7 @@ set -euo pipefail
 # Usage:
 #   sudo bash setup-firewall.sh                     # uses initial IP %s
 #   sudo bash setup-firewall.sh 1.2.3.4             # updates allowed IP after home IP rotation
-#   sudo bash setup-firewall.sh --force             # proceeds past extra-port / wide-rule warnings
+#   sudo bash setup-firewall.sh --force             # proceeds past extra-port warning (never overrides wide 53/80/443 rules)
 #   sudo bash setup-firewall.sh 1.2.3.4 --force
 
 DEFAULT_ALLOWED_IP="%s"
@@ -296,7 +296,36 @@ if (( 10#$O1 == 0 || 10#$O1 == 10 || 10#$O1 == 127 || 10#$O1 >= 224 )) \
   exit 1
 fi
 
-# 1. Detect active SSH TCP port(s) BEFORE touching firewall policy so we never lock the owner out.
+if [[ "${SATOR_SKIP_ROOT_CHECK:-0}" != "1" ]] && (( EUID != 0 )); then
+  echo "Error: setup-firewall.sh must be run as root (for example: sudo bash setup-firewall.sh $ALLOWED_IP)." >&2
+  exit 1
+fi
+
+# 1. Require working 'ss' BEFORE any UFW changes so we never blind-lock ports or miss SSH sockets.
+if ! command -v ss >/dev/null 2>&1; then
+  echo "Error: 'ss' (iproute2) is required to inspect listening ports before enabling UFW." >&2
+  exit 1
+fi
+if ! TCP_LISTEN="$(LC_ALL=C ss -H -ltnp 2>&1)"; then
+  if ! TCP_LISTEN_RAW="$(LC_ALL=C ss -ltnp 2>&1)"; then
+    echo "Error: failed to inspect TCP listening sockets with 'ss':" >&2
+    echo "$TCP_LISTEN_RAW" >&2
+    exit 1
+  fi
+  TCP_LISTEN="$(tail -n +2 <<< "$TCP_LISTEN_RAW")"
+fi
+if ! UDP_LISTEN="$(LC_ALL=C ss -H -lunp 2>&1)"; then
+  if ! UDP_LISTEN_RAW="$(LC_ALL=C ss -lunp 2>&1)"; then
+    echo "Error: failed to inspect UDP listening sockets with 'ss':" >&2
+    echo "$UDP_LISTEN_RAW" >&2
+    exit 1
+  fi
+  UDP_LISTEN="$(tail -n +2 <<< "$UDP_LISTEN_RAW")"
+fi
+TCP_ESTAB="$(LC_ALL=C ss -H -tnp 2>/dev/null || true)"
+
+# 2. Detect active SSH TCP port(s) from sshd -T (ListenAddress + Port), systemd ssh.socket,
+#    live sshd listening/established sockets, and SSH_CONNECTION before touching firewall rules.
 declare -a SSH_PORTS=()
 add_ssh_port() {
   local p="${1:-}"
@@ -328,10 +357,54 @@ if [[ -z "${SSHD_BIN+x}" ]]; then
   fi
 fi
 if [[ -n "${SSHD_BIN:-}" && -x "$SSHD_BIN" ]]; then
+  SSHD_T_OUT="$("$SSHD_BIN" -T 2>/dev/null || true)"
+  LISTEN_FOUND=0
   while IFS= read -r p; do
-    add_ssh_port "$p"
-  done < <("$SSHD_BIN" -T 2>/dev/null | awk '/^port / { print $2 }' || true)
+    if [[ -n "$p" ]]; then
+      add_ssh_port "$p"
+      LISTEN_FOUND=1
+    fi
+  done < <(awk '
+    /^listenaddress / {
+      addr = $2
+      if (addr ~ /:[0-9]+$/) {
+        sub(/^.*:/, "", addr)
+        if (addr + 0 > 0) print addr
+      }
+    }
+  ' <<< "$SSHD_T_OUT")
+  if (( LISTEN_FOUND == 0 )); then
+    while IFS= read -r p; do
+      add_ssh_port "$p"
+    done < <(awk '/^port / { print $2 }' <<< "$SSHD_T_OUT")
+  fi
 fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  for unit in ssh.socket sshd.socket; do
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+      while IFS= read -r p; do
+        add_ssh_port "$p"
+      done < <(systemctl show "$unit" -p Listen --value 2>/dev/null | awk '{
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /:[0-9]+$/) {
+            tok = $i
+            sub(/^.*:/, "", tok)
+            print tok
+          }
+        }
+      }' || true)
+    fi
+  done
+fi
+
+while IFS= read -r p; do
+  add_ssh_port "$p"
+done < <(awk '/"sshd"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_LISTEN")
+
+while IFS= read -r p; do
+  add_ssh_port "$p"
+done < <(awk '$1 == "ESTAB" && /"sshd"/ { ep = $4; sub(/^.*:/, "", ep); print ep }' <<< "$TCP_ESTAB")
 
 if [[ -n "${SSH_CONNECTION:-}" ]]; then
   SESSION_PORT="$(awk '{ print $4 }' <<< "$SSH_CONNECTION")"
@@ -339,7 +412,7 @@ if [[ -n "${SSH_CONNECTION:-}" ]]; then
 fi
 
 if (( ${#SSH_PORTS[@]} == 0 )); then
-  echo "Error: could not detect active SSH port from 'sshd -T' or SSH_CONNECTION." >&2
+  echo "Error: could not detect active SSH port from 'sshd -T', ssh.socket, 'ss', or SSH_CONNECTION." >&2
   echo "Refusing to enable UFW default-deny to avoid locking you out. Re-run with SSH_PORT=<port>." >&2
   exit 1
 fi
@@ -355,80 +428,104 @@ is_ssh_port() {
   return 1
 }
 
-# 2. Pre-flight check on listening sockets (80/443 conflicts and other services that UFW would block).
+# 3. Pre-flight check on listening sockets (external 53, 80, 443 conflicts and other services that UFW would close).
 SNIPROXY_RUNNING=0
+DNSMASQ_RUNNING=0
 if command -v docker >/dev/null 2>&1; then
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'sator-sniproxy'; then
+  DOCKER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  if grep -qx 'sator-sniproxy' <<< "$DOCKER_NAMES"; then
     SNIPROXY_RUNNING=1
+  fi
+  if grep -qx 'sator-dnsmasq' <<< "$DOCKER_NAMES"; then
+    DNSMASQ_RUNNING=1
   fi
 fi
 
-if command -v ss >/dev/null 2>&1; then
-  TCP_LISTEN="$(LC_ALL=C ss -H -ltnp 2>/dev/null || LC_ALL=C ss -ltnp 2>/dev/null | tail -n +2 || true)"
-  UDP_LISTEN="$(LC_ALL=C ss -H -lunp 2>/dev/null || LC_ALL=C ss -lunp 2>/dev/null | tail -n +2 || true)"
+CONFLICT_DNS=""
+CONFLICT_WEB=""
+OTHER_LISTEN=""
 
-  CONFLICT_WEB=""
-  OTHER_LISTEN=""
-
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    local_ep="$(awk '{ print $4 }' <<< "$line")"
-    [[ -z "$local_ep" ]] && continue
-    host_part="${local_ep%%:*}"
-    port_part="${local_ep##*:}"
-    if [[ "$host_part" =~ ^127\. ]] || [[ "$host_part" == "[::1]"* ]] || [[ "$host_part" == "::1"* ]] || [[ "$host_part" =~ ^\[?fe80: ]]; then
-      continue
-    fi
-    if ! [[ "$port_part" =~ ^[0-9]+$ ]]; then
-      continue
-    fi
-    if [[ "$port_part" == "80" || "$port_part" == "443" ]]; then
-      if [[ "$line" != *"sniproxy"* ]] && (( SNIPROXY_RUNNING == 0 )); then
-        CONFLICT_WEB+="${line}"$'\n'
-      elif [[ "$line" == *"users:(("* && "$line" != *"sniproxy"* ]]; then
-        CONFLICT_WEB+="${line}"$'\n'
-      fi
-      continue
-    fi
-    if [[ "$port_part" == "53" ]] || is_ssh_port "$port_part"; then
-      continue
-    fi
-    OTHER_LISTEN+="  [tcp/${port_part}] ${line}"$'\n'
-  done <<< "$TCP_LISTEN"
-
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    local_ep="$(awk '{ print $4 }' <<< "$line")"
-    [[ -z "$local_ep" ]] && continue
-    host_part="${local_ep%%:*}"
-    port_part="${local_ep##*:}"
-    if [[ "$host_part" =~ ^127\. ]] || [[ "$host_part" == "[::1]"* ]] || [[ "$host_part" == "::1"* ]] || [[ "$host_part" =~ ^\[?fe80: ]]; then
-      continue
-    fi
-    if ! [[ "$port_part" =~ ^[0-9]+$ ]]; then
-      continue
-    fi
-    if [[ "$port_part" == "53" || "$port_part" == "68" || "$port_part" == "546" ]] || is_ssh_port "$port_part"; then
-      continue
-    fi
-    OTHER_LISTEN+="  [udp/${port_part}] ${line}"$'\n'
-  done <<< "$UDP_LISTEN"
-
-  if [[ -n "$CONFLICT_WEB" ]]; then
-    echo "Error: TCP port 80 or 443 is already occupied by another service (sator-sniproxy needs ports 80 and 443):" >&2
-    printf '%%s' "$CONFLICT_WEB" >&2
-    echo "Stop or move that service to another port before deploying this Smart DNS kit." >&2
-    exit 1
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  local_ep="$(awk '{ print $4 }' <<< "$line")"
+  [[ -z "$local_ep" ]] && continue
+  host_part="${local_ep%%:*}"
+  port_part="${local_ep##*:}"
+  if [[ "$host_part" =~ ^127\. ]] || [[ "$host_part" == "[::1]"* ]] || [[ "$host_part" == "::1"* ]] || [[ "$host_part" =~ ^\[?fe80: ]]; then
+    continue
   fi
-
-  if [[ -n "$OTHER_LISTEN" ]]; then
-    echo "Warning: other external listening ports were detected on this VPS:" >&2
-    printf '%%s' "$OTHER_LISTEN" >&2
-    echo "Enabling UFW default-deny incoming will close ports not explicitly allowed in UFW (only SSH ${SSH_PORTS[*]}, 53, 80, 443 are opened by this script)." >&2
-    if (( FORCE == 0 )); then
-      echo "Allow needed ports in UFW first or re-run with --force if you want to proceed anyway." >&2
-      exit 1
+  if ! [[ "$port_part" =~ ^[0-9]+$ ]]; then
+    continue
+  fi
+  if is_ssh_port "$port_part"; then
+    continue
+  fi
+  if [[ "$port_part" == "53" ]]; then
+    if [[ "$line" != *"dnsmasq"* ]] && (( DNSMASQ_RUNNING == 0 )); then
+      CONFLICT_DNS+="  [tcp/53] ${line}"$'\n'
+    elif [[ "$line" == *"users:(("* && "$line" != *"dnsmasq"* ]]; then
+      CONFLICT_DNS+="  [tcp/53] ${line}"$'\n'
     fi
+    continue
+  fi
+  if [[ "$port_part" == "80" || "$port_part" == "443" ]]; then
+    if [[ "$line" != *"sniproxy"* ]] && (( SNIPROXY_RUNNING == 0 )); then
+      CONFLICT_WEB+="  [tcp/${port_part}] ${line}"$'\n'
+    elif [[ "$line" == *"users:(("* && "$line" != *"sniproxy"* ]]; then
+      CONFLICT_WEB+="  [tcp/${port_part}] ${line}"$'\n'
+    fi
+    continue
+  fi
+  OTHER_LISTEN+="  [tcp/${port_part}] ${line}"$'\n'
+done <<< "$TCP_LISTEN"
+
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  local_ep="$(awk '{ print $4 }' <<< "$line")"
+  [[ -z "$local_ep" ]] && continue
+  host_part="${local_ep%%:*}"
+  port_part="${local_ep##*:}"
+  if [[ "$host_part" =~ ^127\. ]] || [[ "$host_part" == "[::1]"* ]] || [[ "$host_part" == "::1"* ]] || [[ "$host_part" =~ ^\[?fe80: ]]; then
+    continue
+  fi
+  if ! [[ "$port_part" =~ ^[0-9]+$ ]]; then
+    continue
+  fi
+  if [[ "$port_part" == "68" || "$port_part" == "546" ]] || is_ssh_port "$port_part"; then
+    continue
+  fi
+  if [[ "$port_part" == "53" ]]; then
+    if [[ "$line" != *"dnsmasq"* ]] && (( DNSMASQ_RUNNING == 0 )); then
+      CONFLICT_DNS+="  [udp/53] ${line}"$'\n'
+    elif [[ "$line" == *"users:(("* && "$line" != *"dnsmasq"* ]]; then
+      CONFLICT_DNS+="  [udp/53] ${line}"$'\n'
+    fi
+    continue
+  fi
+  OTHER_LISTEN+="  [udp/${port_part}] ${line}"$'\n'
+done <<< "$UDP_LISTEN"
+
+if [[ -n "$CONFLICT_DNS" ]]; then
+  echo "Error: external port 53 is already occupied by another DNS service (sator-dnsmasq needs external port 53):" >&2
+  printf '%%s' "$CONFLICT_DNS" >&2
+  echo "Note: Ubuntu's local stub on 127.0.0.53:53 is fine, only non-loopback port 53 listeners conflict." >&2
+  exit 1
+fi
+
+if [[ -n "$CONFLICT_WEB" ]]; then
+  echo "Error: TCP port 80 or 443 is already occupied by another service (sator-sniproxy needs ports 80 and 443):" >&2
+  printf '%%s' "$CONFLICT_WEB" >&2
+  echo "Stop or move that service to another port before deploying this Smart DNS kit." >&2
+  exit 1
+fi
+
+if [[ -n "$OTHER_LISTEN" ]]; then
+  echo "Warning: other external listening ports were detected on this VPS:" >&2
+  printf '%%s' "$OTHER_LISTEN" >&2
+  echo "Enabling UFW default-deny incoming will close ports not explicitly allowed in UFW (only SSH ${SSH_PORTS[*]}, 53, 80, 443 are managed by this script)." >&2
+  if (( FORCE == 0 )); then
+    echo "Allow needed ports in UFW first or re-run with --force if you want to proceed anyway." >&2
+    exit 1
   fi
 fi
 
@@ -437,31 +534,201 @@ if ! command -v ufw >/dev/null 2>&1; then
   apt-get update && apt-get install -y ufw
 fi
 
-# 3. Check existing UFW rules for wide Anywhere / 0.0.0.0/0 / ::/0 permissions on 53, 80, or 443.
-EXISTING_UFW="$(LC_ALL=C ufw status 2>/dev/null || true)"
-WIDE_RULES="$(awk '
-  /ALLOW/ && !/ALLOW OUT/ && !/sator-smart-dns/ && (/Anywhere/ || /0\.0\.0\.0\/0/ || /::\/0/) {
-    split($0, parts, /ALLOW/)
-    target = parts[1]
-    if (target ~ /(^|[, ])(53|80|443)(\/|,| |$)/ || target ~ /Nginx|Apache|Caddy|WWW|Bind9|DNS/) {
-      print "  " $0
+# Helpers to inspect both 'ufw status' (active firewall) and 'ufw show added' (works even when UFW is inactive).
+find_wide_ufw_rules() {
+  local status_txt="${1:-}"
+  local added_txt="${2:-}"
+  local ignore_tag="${3:-0}"
+
+  awk -v ignore_tag="$ignore_tag" '
+    function port_hits_kit(spec,    clean, n, arr, i, lo, hi, bounds) {
+      clean = spec
+      sub(/\/(tcp|udp)$/, "", clean)
+      n = split(clean, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == "53" || arr[i] == "80" || arr[i] == "443") return 1
+        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+          split(arr[i], bounds, ":")
+          lo = bounds[1] + 0
+          hi = bounds[2] + 0
+          if ((53 >= lo && 53 <= hi) || (80 >= lo && 80 <= hi) || (443 >= lo && 443 <= hi)) return 1
+        }
+      }
+      return 0
     }
-  }
-' <<< "$EXISTING_UFW")"
+    function target_hits_kit(t,    tl, nt, toks, i) {
+      tl = tolower(t)
+      if (tl ~ /(^|[^a-z])(anywhere|any|0\.0\.0\.0\/0|::\/0)([^a-z0-9]|$)/) return 1
+      if (tl ~ /(nginx|apache|caddy|www|http|https|bind9|dns|domain)/) return 1
+      nt = split(tl, toks, /[[:space:]]+/)
+      for (i = 1; i <= nt; i++) {
+        if (toks[i] == "(v6)" || toks[i] == "in" || toks[i] == "on") continue
+        if (port_hits_kit(toks[i])) return 1
+      }
+      return 0
+    }
+    /ALLOW/ && !/ALLOW OUT/ {
+      if (ignore_tag == "1" && /sator-smart-dns/) next
+      pos = index($0, "ALLOW")
+      if (pos == 0) next
+      target = substr($0, 1, pos - 1)
+      rest = substr($0, pos + 5)
+      sub(/^[[:space:]]+(IN|FWD)[[:space:]]+/, " ", rest)
+      if (rest ~ /(Anywhere|0\.0\.0\.0\/0|::\/0|(^|[[:space:]])any([[:space:]]|$))/) {
+        if (target_hits_kit(target)) {
+          print "  [status] " $0
+        }
+      }
+    }
+  ' <<< "$status_txt"
+
+  awk -v ignore_tag="$ignore_tag" '
+    function port_hits_kit(spec,    clean, n, arr, i, lo, hi, bounds) {
+      clean = spec
+      sub(/\/(tcp|udp)$/, "", clean)
+      n = split(clean, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == "53" || arr[i] == "80" || arr[i] == "443") return 1
+        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+          split(arr[i], bounds, ":")
+          lo = bounds[1] + 0
+          hi = bounds[2] + 0
+          if ((53 >= lo && 53 <= hi) || (80 >= lo && 80 <= hi) || (443 >= lo && 443 <= hi)) return 1
+        }
+      }
+      return 0
+    }
+    /^[[:space:]]*ufw[[:space:]]+/ {
+      if (ignore_tag == "1" && /sator-smart-dns/) next
+      line = tolower($0)
+      if (line !~ /ufw[[:space:]]+(route[[:space:]]+)?allow([[:space:]]|$)/) next
+      if (line ~ /ufw[[:space:]]+allow[[:space:]]+out([[:space:]]|$)/) next
+      wide_src = 0
+      if (line !~ /(^|[[:space:]])from[[:space:]]+/) {
+        wide_src = 1
+      } else if (line ~ /(^|[[:space:]])from[[:space:]]+(any|anywhere|0\.0\.0\.0\/0|::\/0)([[:space:]]|$)/) {
+        wide_src = 1
+      }
+      if (!wide_src) next
+      if (line ~ /(nginx|apache|caddy|www|http|https|bind9|dns|domain)/) {
+        print "  [added]  " $0
+        next
+      }
+      has_port_kw = (line ~ /(^|[[:space:]])port[[:space:]]+/)
+      all_ports_rule = ((line ~ /(^|[[:space:]])(from|to)[[:space:]]+/ || line ~ /allow[[:space:]]+in[[:space:]]+on[[:space:]]+/) && !has_port_kw && line !~ /(^|[[:space:]])app[[:space:]]+/)
+      clean_line = line
+      gsub(/["'\'']/, "", clean_line)
+      n = split(clean_line, toks, /[[:space:]]+/)
+      matched = 0
+      for (i = 1; i <= n; i++) {
+        if (toks[i] == "port" && i < n) {
+          if (port_hits_kit(toks[i + 1])) matched = 1
+        } else if (!has_port_kw && toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
+          if (port_hits_kit(toks[i])) matched = 1
+        }
+      }
+      if (matched || all_ports_rule) {
+        print "  [added]  " $0
+      }
+    }
+  ' <<< "$added_txt"
+}
+
+ssh_port_has_existing_allow() {
+  local ssh_p="$1"
+  local status_txt="${2:-}"
+  local added_txt="${3:-}"
+
+  if awk -v p="$ssh_p" '
+    function spec_covers_tcp(spec, port,    proto, clean, n, arr, i, bounds) {
+      if (spec ~ /\/udp$/) return 0
+      clean = spec
+      sub(/\/tcp$/, "", clean)
+      n = split(clean, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == port) return 1
+        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+          split(arr[i], bounds, ":")
+          if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
+        }
+      }
+      return 0
+    }
+    /ALLOW/ && !/ALLOW OUT/ {
+      pos = index($0, "ALLOW")
+      if (pos == 0) next
+      target = tolower(substr($0, 1, pos - 1))
+      if (p == "22" && target ~ /(openssh|(^|[^a-z])ssh([^a-z]|$))/) { found = 1; exit }
+      n = split(target, toks, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (spec_covers_tcp(toks[i], p)) { found = 1; exit }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<< "$status_txt"; then
+    return 0
+  fi
+
+  if awk -v p="$ssh_p" '
+    function spec_covers_tcp(spec, port,    clean, n, arr, i, bounds) {
+      if (spec ~ /\/udp$/) return 0
+      clean = spec
+      sub(/\/tcp$/, "", clean)
+      n = split(clean, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == port) return 1
+        if (arr[i] ~ /^[0-9]+:[0-9]+$/) {
+          split(arr[i], bounds, ":")
+          if (port + 0 >= bounds[1] + 0 && port + 0 <= bounds[2] + 0) return 1
+        }
+      }
+      return 0
+    }
+    /^[[:space:]]*ufw[[:space:]]+/ {
+      line = tolower($0)
+      if (line !~ /ufw[[:space:]]+allow([[:space:]]|$)/) next
+      if (line ~ /ufw[[:space:]]+allow[[:space:]]+out([[:space:]]|$)/) next
+      if (line ~ /(^|[[:space:]])proto[[:space:]]+udp([[:space:]]|$)/) next
+      gsub(/["'\'']/, "", line)
+      if (p == "22" && line ~ /(openssh|(^|[[:space:]])ssh([[:space:]]|$))/) { found = 1; exit }
+      has_port_kw = (line ~ /(^|[[:space:]])port[[:space:]]+/)
+      n = split(line, toks, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (toks[i] == "port" && i < n) {
+          if (spec_covers_tcp(toks[i + 1], p)) { found = 1; exit }
+        } else if (!has_port_kw && toks[i] ~ /^[0-9,:]+(\/(tcp|udp))?$/) {
+          if (spec_covers_tcp(toks[i], p)) { found = 1; exit }
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<< "$added_txt"; then
+    return 0
+  fi
+
+  return 1
+}
+
+# 4. Pre-flight UFW check (covers both active 'ufw status' and inactive 'ufw show added').
+EXISTING_UFW="$(LC_ALL=C ufw status 2>/dev/null || true)"
+ADDED_UFW="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+WIDE_RULES="$(find_wide_ufw_rules "$EXISTING_UFW" "$ADDED_UFW" "1")"
 
 if [[ -n "$WIDE_RULES" ]]; then
-  echo "Warning: existing UFW rules allow wide public access to ports 53, 80, or 443:" >&2
+  echo "Error: existing UFW configuration contains wide public allow rules covering ports 53, 80, or 443:" >&2
   echo "$WIDE_RULES" >&2
-  echo "A narrow rule for $ALLOWED_IP will NOT override an older 'Anywhere' allow rule!" >&2
-  if (( FORCE == 0 )); then
-    echo "Delete those wide UFW rules first (ufw status numbered / ufw delete <N>), or pass --force if intended." >&2
-    exit 1
-  fi
+  echo "A narrow rule for $ALLOWED_IP will NOT override an older 'Anywhere' allow rule (even if UFW was previously inactive)." >&2
+  echo "Delete those wide UFW rules first (ufw show added / ufw delete ...); --force never allows an open DNS resolver or open SNI-proxy." >&2
+  exit 1
 fi
 
-echo "Keeping SSH (${SSH_PORTS[*]}) open and removing previous sator-smart-dns rules..."
+echo "Ensuring SSH (${SSH_PORTS[*]}) access is preserved and removing previous sator-smart-dns rules..."
 for port in "${SSH_PORTS[@]}"; do
-  ufw allow "${port}/tcp" >/dev/null
+  if ssh_port_has_existing_allow "$port" "$EXISTING_UFW" "$ADDED_UFW"; then
+    echo "Preserving existing UFW allow rule for SSH port ${port}/tcp (source restrictions kept intact)."
+  else
+    ufw allow "${port}/tcp" >/dev/null
+  fi
 done
 
 # Delete old sator-smart-dns rules in reverse numerical order (handles both [ 1]..[ 9] and [10+]).
@@ -487,24 +754,40 @@ ufw allow from "$ALLOWED_IP" to any port 443 proto tcp comment "sator-smart-dns"
 
 ufw --force enable
 
-# 4. Verify final UFW policy: rules for ALLOWED_IP exist and port 53 is never open to Anywhere.
+# 5. Strict post-verification: all 4 exact rules (53/udp, 53/tcp, 80/tcp, 443/tcp) exist for exact token ALLOWED_IP,
+#    and NO wide rules exist on 53, 80, or 443 (including ranges, profiles, or Anywhere-to-Anywhere).
 FINAL_UFW="$(LC_ALL=C ufw status)"
-if ! grep -Fq "$ALLOWED_IP" <<< "$FINAL_UFW"; then
-  echo "Error: UFW verification failed: expected rules for $ALLOWED_IP were not found in 'ufw status'." >&2
-  exit 1
-fi
-WIDE_DNS_FINAL="$(awk '
-  /ALLOW/ && !/ALLOW OUT/ && (/Anywhere/ || /0\.0\.0\.0\/0/ || /::\/0/) {
-    split($0, parts, /ALLOW/)
-    target = parts[1]
-    if (target ~ /(^|[, ])53(\/|,| |$)/ || target ~ /Bind9|DNS/) {
-      print "  " $0
+FINAL_ADDED="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+
+for req_port in "53/udp" "53/tcp" "80/tcp" "443/tcp"; do
+  if ! awk -v p="$req_port" -v ip="$ALLOWED_IP" '
+    /ALLOW/ && !/ALLOW OUT/ {
+      line = $0
+      sub(/#.*$/, "", line)
+      pos = index(line, "ALLOW")
+      if (pos == 0) next
+      target = substr(line, 1, pos - 1)
+      rest = substr(line, pos + 5)
+      n1 = split(target, t1, /[[:space:]]+/)
+      port_ok = 0
+      for (i = 1; i <= n1; i++) if (t1[i] == p) port_ok = 1
+      if (!port_ok) next
+      n2 = split(rest, t2, /[[:space:]]+/)
+      for (j = 1; j <= n2; j++) {
+        if (t2[j] == ip) { ok = 1; exit }
+      }
     }
-  }
-' <<< "$FINAL_UFW")"
-if [[ -n "$WIDE_DNS_FINAL" ]]; then
-  echo "Error: UFW verification failed: port 53 is still open to the world (open DNS resolver risk):" >&2
-  echo "$WIDE_DNS_FINAL" >&2
+    END { exit(ok ? 0 : 1) }
+  ' <<< "$FINAL_UFW"; then
+    echo "Error: UFW verification failed: exact rule '${req_port} ALLOW ${ALLOWED_IP}' was not found in 'ufw status'." >&2
+    exit 1
+  fi
+done
+
+WIDE_FINAL="$(find_wide_ufw_rules "$FINAL_UFW" "$FINAL_ADDED" "0")"
+if [[ -n "$WIDE_FINAL" ]]; then
+  echo "Error: UFW verification failed: ports 53, 80, or 443 are still open beyond $ALLOWED_IP:" >&2
+  echo "$WIDE_FINAL" >&2
   exit 1
 fi
 
