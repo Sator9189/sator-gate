@@ -328,4 +328,23 @@ func TestSoleAntigravityFallbackFailureEndToEndPipeline(t *testing.T) {
 		t.Fatalf("expected exact-IP rule on same raw probe dataset to remain Unconfirmed (paused), got status=%v reason=%v allowedNow=%v frozen=%v",
 			snapIP.Status, snapIP.Reason, snapIP.AllowedNow, fp.frozen[701])
 	}
+
+	// 3. Mixed group (Apps: ["claude", "antigravity"], BlockWhenOffline: false):
+	//    When Google answers DE over HTTPS, internet connectivity IS live (not offline), while Claude's own
+	//    probe failed; the mixed group intentionally transitions to Unconfirmed (paused) rather than letting
+	//    Claude send traffic unverified over an active network (consistent with [claude, chatgpt] partial failure).
+	fp.list = append(fp.list, procs.Proc{PID: 702, Start: 1, Name: "Claude", Path: "/Applications/Claude.app/Contents/MacOS/Claude"})
+	cfgMixed := cfgCountry.Clone()
+	cfgMixed.Apps = []string{"claude", "antigravity"}
+	cfgMixed.BlockWhenOffline = false
+	g.SetConfig(now, cfgMixed)
+	now = now.Add(time.Second)
+	probe3 := assembleProbeResult(cfgMixed, guard.ProbeResult{NetID: "net1"}, rawDirect, nil, netwatch.IPResult{}, netwatch.ErrOffline, rawRoutes, countryLookup)
+	g.HandleProbe(now, probe3)
+	g.Step(now)
+	snapMixed := g.Snapshot(now)
+	if snapMixed.Offline || snapMixed.Status != guard.Suspect || snapMixed.Reason != guard.Unconfirmed || !fp.frozen[702] {
+		t.Fatalf("expected mixed [claude, antigravity] group with live Google + failed Claude probe to pause as Unconfirmed (not Offline bypass), got offline=%v status=%v reason=%v claudeFrozen=%v",
+			snapMixed.Offline, snapMixed.Status, snapMixed.Reason, fp.frozen[702])
+	}
 }

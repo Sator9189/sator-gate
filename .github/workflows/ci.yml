@@ -28,9 +28,9 @@ jobs:
       - name: Race
         if: runner.os != 'Windows'
         run: go test -race -count=1 ./internal/...
-      - name: Extension tests
+      - name: Extension and panel tests
         if: runner.os == 'Linux'
-        run: node --test scripts/test-extension.mjs
+        run: node --test scripts/test-extension.mjs scripts/test-panel.mjs
       - name: Build
         shell: bash
         run: |

@@ -69,7 +69,7 @@
 ```bash
 go vet ./...
 go test -race -count=1 ./...
-node --test scripts/test-extension.mjs
+node --test scripts/test-extension.mjs scripts/test-panel.mjs
 VERSION=0.3.0 bash scripts/build-mac.sh
 VERSION=0.3.0 bash scripts/build-windows.sh
 bash scripts/build-extension.sh

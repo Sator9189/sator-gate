@@ -322,12 +322,16 @@ if [[ "${1:-}" == "show" && "${2:-}" == "added" ]]; then
     echo "ERROR: problem reading user.rules" >&2
     exit 1
   fi
+  if [[ "${MOCK_UFW_ADDED_BAD_HDR:-}" == "1" ]]; then
+    echo "Unexpected output without header"
+    exit 0
+  fi
   echo "Added user rules (see 'ufw status' for running firewall):"
   awk -F'\t' 'NF >= 1 && $1 != "" { print $1 }' "$RULES_FILE"
   exit 0
 fi
 if [[ "${1:-}" == "status" && "${2:-}" == "numbered" ]]; then
-  if [[ "${MOCK_UFW_STATUS_FAIL:-}" == "1" ]]; then
+  if [[ "${MOCK_UFW_STATUS_FAIL:-}" == "1" || "${MOCK_UFW_NUMBERED_FAIL:-}" == "1" ]]; then
     echo "ERROR: problem running ufw" >&2
     exit 1
   fi
@@ -343,6 +347,10 @@ if [[ "${1:-}" == "status" ]]; then
   if [[ "${MOCK_UFW_STATUS_FAIL:-}" == "1" ]]; then
     echo "ERROR: problem running ufw" >&2
     exit 1
+  fi
+  if [[ "${MOCK_UFW_STATUS_BAD_HDR:-}" == "1" ]]; then
+    echo "Firewall state unknown"
+    exit 0
   fi
   if [[ "$IS_ACTIVE" != "1" ]]; then
     echo "Status: inactive"
@@ -708,44 +716,52 @@ fi
 		t.Fatalf("expected existing DENY on 443/tcp to abort before modifying UFW, got err=%v out=%s", err, out)
 	}
 
-	// 9. Codex 2401b4c #1: Manual SSH rule whose comment mentions 'sator-smart-dns' (or even equals 'sator-smart-dns')
+	// 9. Codex 2401b4c #1: Manual SSH rule whose comment mentions 'sator-smart-dns' OR even literally equals 'sator-smart-dns'
 	//    MUST NEVER be deleted during A -> B IP rotation (tested in BOTH inactive and active UFW states!).
-	for _, startActive := range []bool{false, true} {
-		setUFW(startActive,
-			[2]string{
-				"ufw allow from 198.51.100.10 to any port 22 proto tcp comment 'admin ssh for sator-smart-dns'",
-				"22/tcp ALLOW IN 198.51.100.10 # admin ssh for sator-smart-dns",
-			},
-			[2]string{"ufw allow from 91.1.1.1 to any port 53 proto udp comment 'sator-smart-dns'", "53/udp ALLOW IN 91.1.1.1 # sator-smart-dns"},
-			[2]string{"ufw allow from 91.1.1.1 to any port 53 proto tcp comment 'sator-smart-dns'", "53/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
-			[2]string{"ufw allow from 91.1.1.1 to any port 80 proto tcp comment 'sator-smart-dns'", "80/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
-			[2]string{"ufw allow from 91.1.1.1 to any port 443 proto tcp comment 'sator-smart-dns'", "443/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
-		)
-		out, err = runFW([]string{
-			"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
-			"MOCK_SSHD_PORT=22",
-			"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22 198.51.100.10:51234 users:((\"sshd-session\",pid=77,fd=4))\n",
-		}, "95.165.12.44")
-		if err != nil {
-			t.Fatalf("expected A->B rotation (startActive=%v) with manual SSH comment mentioning sator-smart-dns to succeed, got err=%v\n%s", startActive, err, out)
-		}
-		finalRulesBytes, _ = os.ReadFile(ufwRules)
-		finalRulesStr := string(finalRulesBytes)
-		if !strings.Contains(finalRulesStr, "22/tcp ALLOW IN 198.51.100.10 # admin ssh for sator-smart-dns") {
-			t.Fatalf("manual SSH rule mentioning sator-smart-dns was deleted (startActive=%v)!\nrules:\n%s", startActive, finalRulesStr)
-		}
-		if strings.Contains(finalRulesStr, "91.1.1.1") || strings.Contains(finalRulesStr, "22/tcp ALLOW IN Anywhere") {
-			t.Fatalf("unexpected stale A or widened SSH rule (startActive=%v):\n%s", startActive, finalRulesStr)
+	for _, sshComment := range []string{"admin ssh for sator-smart-dns", "sator-smart-dns"} {
+		for _, startActive := range []bool{false, true} {
+			setUFW(startActive,
+				[2]string{
+					"ufw allow from 198.51.100.10 to any port 22 proto tcp comment '" + sshComment + "'",
+					"22/tcp ALLOW IN 198.51.100.10 # " + sshComment,
+				},
+				[2]string{"ufw allow from 91.1.1.1 to any port 53 proto udp comment 'sator-smart-dns'", "53/udp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+				[2]string{"ufw allow from 91.1.1.1 to any port 53 proto tcp comment 'sator-smart-dns'", "53/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+				[2]string{"ufw allow from 91.1.1.1 to any port 80 proto tcp comment 'sator-smart-dns'", "80/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+				[2]string{"ufw allow from 91.1.1.1 to any port 443 proto tcp comment 'sator-smart-dns'", "443/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+			)
+			out, err = runFW([]string{
+				"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+				"MOCK_SSHD_PORT=22",
+				"MOCK_SS_ESTAB=ESTAB 0 0 203.0.113.10:22 198.51.100.10:51234 users:((\"sshd-session\",pid=77,fd=4))\n",
+			}, "95.165.12.44")
+			if err != nil {
+				t.Fatalf("expected A->B rotation (startActive=%v, comment=%q) to succeed, got err=%v\n%s", startActive, sshComment, err, out)
+			}
+			finalRulesBytes, _ = os.ReadFile(ufwRules)
+			finalRulesStr := string(finalRulesBytes)
+			if !strings.Contains(finalRulesStr, "22/tcp ALLOW IN 198.51.100.10 # "+sshComment) {
+				t.Fatalf("manual SSH rule with comment=%q was deleted (startActive=%v)!\nrules:\n%s", sshComment, startActive, finalRulesStr)
+			}
+			if strings.Contains(finalRulesStr, "91.1.1.1") || strings.Contains(finalRulesStr, "22/tcp ALLOW IN Anywhere") {
+				t.Fatalf("unexpected stale A or widened SSH rule (startActive=%v, comment=%q):\n%s", startActive, sshComment, finalRulesStr)
+			}
 		}
 	}
 
-	// 10. Codex 2401b4c #2: Error reading 'ufw status' or 'ufw show added' aborts BEFORE adding or deleting any rule!
+	// 10. Codex 2401b4c #2: Error or malformed header reading 'ufw status' or 'ufw show added' aborts BEFORE adding or deleting any rule,
+	//     and failure of 'ufw status numbered' is also never suppressed!
 	setUFW(false, [2]string{
 		"ufw allow from 198.51.100.10 to any port 22 proto tcp",
 		"22/tcp ALLOW IN 198.51.100.10",
 	})
 	beforeBytes, _ := os.ReadFile(ufwRules)
-	for _, failEnv := range []string{"MOCK_UFW_STATUS_FAIL=1", "MOCK_UFW_ADDED_FAIL=1"} {
+	for _, failEnv := range []string{
+		"MOCK_UFW_STATUS_FAIL=1",
+		"MOCK_UFW_ADDED_FAIL=1",
+		"MOCK_UFW_STATUS_BAD_HDR=1",
+		"MOCK_UFW_ADDED_BAD_HDR=1",
+	} {
 		out, err = runFW([]string{
 			"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
 			"MOCK_SSHD_PORT=22",
@@ -756,6 +772,15 @@ fi
 			t.Fatalf("expected clean abort with zero rule mutations on %s, got err=%v\nbefore=%q\nafter=%q\nout=%s",
 				failEnv, err, string(beforeBytes), string(afterBytes), out)
 		}
+	}
+	setUFW(true, [2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"})
+	out, err = runFW([]string{
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+		"MOCK_UFW_NUMBERED_FAIL=1",
+	})
+	if err == nil || !strings.Contains(out, "ufw status numbered") {
+		t.Fatalf("expected failure of 'ufw status numbered' to abort cleanly, got err=%v out=%s", err, out)
 	}
 
 	// 11. Codex 2401b4c #3: Exact IPv6 SSH ALLOW vs DENY vs ambiguous interface rule carry action & family accurately!
