@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -898,5 +899,73 @@ fi
 	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
 	if err == nil || !strings.Contains(out, "ufw app info") {
 		t.Fatalf("expected unknown UFW profile to fail-closed when 'ufw app info' fails, got err=%v out=%s", err, out)
+	}
+
+	// 13. Debian 12 / Ubuntu 22.04 mawk compatibility:
+	//     * No awk regex may use interval quantifiers ({m,n}), which older mawk (1.3.4-20200120) rejects.
+	//     * If default awk fails the compatibility probe, setup-firewall.sh falls back to gawk;
+	//       if neither works (and apt-get is unavailable), it aborts fail-closed before touching UFW.
+	rawScriptBytes, readErr := os.ReadFile(scriptPath)
+	if readErr != nil {
+		t.Fatalf("read generated setup-firewall.sh: %v", readErr)
+	}
+	braceQuant := regexp.MustCompile(`\{[0-9]+,[0-9]*\}`)
+	for idx, line := range strings.Split(string(rawScriptBytes), "\n") {
+		if strings.Contains(line, "=~") {
+			continue // Bash ERE supports {m,n} natively
+		}
+		if braceQuant.MatchString(line) {
+			t.Fatalf("generated setup-firewall.sh line %d contains awk-incompatible interval quantifier {m,n}: %s", idx+1, line)
+		}
+	}
+
+	realAwk, err := exec.LookPath("awk")
+	if err != nil {
+		t.Fatalf("locate system awk: %v", err)
+	}
+	awkFallbackDir := filepath.Join(dir, "awk-fallback-bin")
+	if err := os.MkdirAll(awkFallbackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub awk rejects POSIX character classes / hex escapes (simulates an incompatible awk binary),
+	// while still allowing unrelated simple awk calls inside the test's mock ufw helper.
+	stubBadAwk := "#!/bin/sh\ncase \"$*\" in\n  *\"[[:space:]]\"*|*\"\\x27\"*) exit 1 ;;\nesac\nexec " + realAwk + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(awkFallbackDir, "awk"), []byte(stubBadAwk), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub gawk delegates to the real system awk.
+	if err := os.WriteFile(filepath.Join(awkFallbackDir, "gawk"), []byte("#!/bin/sh\nexec "+realAwk+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setUFW(true,
+		[2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"},
+		[2]string{"ufw allow from 91.1.1.1 to any port 443 proto tcp comment 'sator-smart-dns'", "443/tcp ALLOW IN 91.1.1.1 # sator-smart-dns"},
+	)
+	out, err = runFW([]string{
+		"PATH=" + awkFallbackDir + ":" + binDir + ":/usr/bin:/bin",
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+	}, "95.165.12.44")
+	if err != nil {
+		t.Fatalf("expected fallback from incompatible awk to gawk to succeed on IP rotation, got err=%v\n%s", err, out)
+	}
+
+	// Without gawk and without apt-get, incompatible awk must abort fail-closed before touching UFW.
+	awkFailOnlyDir := filepath.Join(dir, "awk-fail-only-bin")
+	if err := os.MkdirAll(awkFailOnlyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(awkFailOnlyDir, "awk"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setUFW(false, [2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"})
+	out, err = runFW([]string{
+		"PATH=" + awkFailOnlyDir + ":" + binDir + ":/usr/bin:/bin",
+		"SSHD_BIN=" + filepath.Join(binDir, "sshd"),
+		"MOCK_SSHD_PORT=22",
+	})
+	enBytes, _ = os.ReadFile(ufwEnabled)
+	if err == nil || string(enBytes) != "0" || !strings.Contains(out, "install gawk") {
+		t.Fatalf("expected incompatible awk without gawk to abort fail-closed before enabling UFW, got err=%v enabled=%q out=%s", err, string(enBytes), out)
 	}
 }

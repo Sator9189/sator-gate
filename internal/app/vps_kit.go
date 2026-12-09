@@ -317,6 +317,29 @@ if [[ "${SATOR_SKIP_ROOT_CHECK:-0}" != "1" ]] && (( EUID != 0 )); then
   exit 1
 fi
 
+# Ensure awk supports POSIX character classes ([[:space:]]) and hex escapes (\x27) used below.
+awk_is_compatible() {
+  local bin="$1"
+  command -v "$bin" >/dev/null 2>&1 || return 1
+  printf "  comment 'sator-smart-dns'\n" | "$bin" '/^[[:space:]]+comment[[:space:]]+\x27sator-smart-dns\x27$/ { ok = 1 } END { exit (ok ? 0 : 1) }' >/dev/null 2>&1
+}
+
+AWK_BIN="awk"
+if ! awk_is_compatible "$AWK_BIN"; then
+  if awk_is_compatible gawk; then
+    AWK_BIN="gawk"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "Installing gawk for compatible firewall rule parsing..."
+    apt-get update && apt-get install -y gawk
+    AWK_BIN="gawk"
+  fi
+  if ! awk_is_compatible "$AWK_BIN"; then
+    echo "Error: installed awk does not support required POSIX regex features; install gawk and re-run." >&2
+    exit 1
+  fi
+fi
+awk() { command "$AWK_BIN" "$@"; }
+
 # 1. Require working 'ss' BEFORE any UFW changes so we never blind-lock ports or miss SSH sockets.
 if ! command -v ss >/dev/null 2>&1; then
   echo "Error: 'ss' (iproute2) is required to inspect listening ports before enabling UFW." >&2
@@ -817,7 +840,7 @@ find_non_owner_kit_ufw_rules() {
       rst = substr(body, apos + 5)
       sub(/^[[:space:]]+IN[[:space:]]+/, " ", rst)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", rst)
-      if (rst !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) return 0
+      if (rst !~ /^[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)?$/) return 0
       return 1
     }
     /(ALLOW|LIMIT|DENY|REJECT)/ && !/(ALLOW|LIMIT|DENY|REJECT)[[:space:]]+OUT/ {
@@ -889,7 +912,7 @@ find_non_owner_kit_ufw_rules() {
       norm = tolower(strip_added_comments(raw_line))
       gsub(/[[:space:]]+/, " ", norm)
       gsub(/^ | $/, "", norm)
-      if (norm ~ /^ufw allow from ([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})? to any port (53 proto (udp|tcp)|(80|443) proto tcp)$/) return 1
+      if (norm ~ /^ufw allow from [0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)? to any port (53 proto (udp|tcp)|(80|443) proto tcp)$/) return 1
       return 0
     }
     function port_hits_kit(spec,    clean, n, arr, i, lo, hi, bounds) {
@@ -1017,7 +1040,7 @@ ipv6_matches_cidr() {
       out = ""
       for (i = 1; i <= left_n; i++) {
         g = larr[i]
-        if (g !~ /^[0-9a-f]{1,4}$/) return ""
+        if (g !~ /^[0-9a-f][0-9a-f]?[0-9a-f]?[0-9a-f]?$/) return ""
         out = out substr("0000", 1, 4 - length(g)) g
       }
       if (n_dc == 2) {
@@ -1025,7 +1048,7 @@ ipv6_matches_cidr() {
         for (i = 1; i <= pad; i++) out = out "0000"
         for (i = 1; i <= right_n; i++) {
           g = rarr[i]
-          if (g !~ /^[0-9a-f]{1,4}$/) return ""
+          if (g !~ /^[0-9a-f][0-9a-f]?[0-9a-f]?[0-9a-f]?$/) return ""
           out = out substr("0000", 1, 4 - length(g)) g
         }
       }
@@ -1170,9 +1193,9 @@ extract_ssh_rule_sources() {
         } else if (rest ~ /^(Anywhere|Anywhere[[:space:]]+\(v6\)|0\.0\.0\.0\/0|::\/0|any)$/) {
           if (is_v6 || rest == "::/0") print kind ":V6:ANY"
           else print kind ":V4:ANY"
-        } else if (!is_v6 && rest ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
+        } else if (!is_v6 && rest ~ /^[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)?$/) {
           print kind ":V4:" rest
-        } else if (rest ~ /^[0-9a-fA-F:]+(\/[0-9]{1,3})?$/ && rest ~ /:/) {
+        } else if (rest ~ /^[0-9a-fA-F:]+(\/[0-9][0-9]?[0-9]?)?$/ && rest ~ /:/) {
           print kind ":V6:" rest
         } else {
           print "UNPARSEABLE:" fam ":" $0
@@ -1289,9 +1312,9 @@ extract_ssh_rule_sources() {
           print kind ":V4:ANY"
         } else if (src == "::/0") {
           print kind ":V6:ANY"
-        } else if (src ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) {
+        } else if (src ~ /^[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)?$/) {
           print kind ":V4:" src
-        } else if (src ~ /^[0-9a-f:]+(\/[0-9]{1,3})?$/ && src ~ /:/) {
+        } else if (src ~ /^[0-9a-f:]+(\/[0-9][0-9]?[0-9]?)?$/ && src ~ /:/) {
           print kind ":V6:" src
         } else {
           print "UNPARSEABLE:" fam ":" raw
@@ -1514,7 +1537,7 @@ done < <(awk '
     norm = tolower(strip_added_comments($0))
     gsub(/[[:space:]]+/, " ", norm)
     gsub(/^ | $/, "", norm)
-    if (norm ~ /^ufw allow from ([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})? to any port (53 proto (udp|tcp)|(80|443) proto tcp)$/) {
+    if (norm ~ /^ufw allow from [0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)? to any port (53 proto (udp|tcp)|(80|443) proto tcp)$/) {
       sub(/^ufw /, "", norm)
       print norm
     }
@@ -1553,7 +1576,7 @@ delete_numbered_sator_rules() {
       rst = substr(body, apos + 5)
       sub(/^[[:space:]]+IN[[:space:]]+/, " ", rst)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", rst)
-      if (rst !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/[0-9]{1,2})?$/) next
+      if (rst !~ /^[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?\.[0-9][0-9]?[0-9]?(\/[0-9][0-9]?)?$/) next
       if (keep_ip != "" && rst == keep_ip) next
       print hdr
     }
