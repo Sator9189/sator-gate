@@ -262,6 +262,17 @@ func TestFirewallScriptSSHSafetyPortsAndForceFlags(t *testing.T) {
     printf 'port %s\n' "${MOCK_SSHD_PORT:-}"
   fi
 fi`)
+	writeMock("systemctl", `
+if [[ "${1:-}" == "is-active" ]]; then
+  [[ -n "${MOCK_SYSTEMCTL_SSH_LISTEN:-}" ]] && exit 0
+  exit 1
+fi
+if [[ "${1:-}" == "show" ]]; then
+  printf '%s\n' "${MOCK_SYSTEMCTL_SSH_LISTEN:-}"
+  exit 0
+fi
+exit 1
+`)
 	writeMock("docker", `
 if [[ "${1:-}" == "ps" ]]; then
   printf '%s' "${MOCK_DOCKER_NAMES:-}"
@@ -956,6 +967,12 @@ fi
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(awkFailOnlyDir, "awk"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(awkFailOnlyDir, "gawk"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(awkFailOnlyDir, "apt-get"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	setUFW(false, [2]string{"ufw allow 22/tcp", "22/tcp ALLOW IN Anywhere"})

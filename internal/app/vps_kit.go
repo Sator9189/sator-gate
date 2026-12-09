@@ -330,7 +330,7 @@ if ! awk_is_compatible "$AWK_BIN"; then
     AWK_BIN="gawk"
   elif command -v apt-get >/dev/null 2>&1; then
     echo "Installing gawk for compatible firewall rule parsing..."
-    apt-get update && apt-get install -y gawk
+    (apt-get update && apt-get install -y gawk) || true
     AWK_BIN="gawk"
   fi
   if ! awk_is_compatible "$AWK_BIN"; then
