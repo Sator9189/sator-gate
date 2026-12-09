@@ -716,7 +716,15 @@ resolve_ufw_profiles() {
       return 1
     fi
     prof_ports="$(awk '
-      /^Ports:/ { in_p = 1; next }
+      /^(Port|Ports):/ {
+        in_p = 1
+        sub(/^(Port|Ports):[[:space:]]*/, "")
+        if (NF > 0) {
+          for (i = 1; i <= NF; i++) printf "%%s ", tolower($i)
+        }
+        next
+      }
+      /^[^[:space:]]/ { in_p = 0; next }
       in_p && NF > 0 {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "")
         for (i = 1; i <= NF; i++) printf "%%s ", tolower($i)

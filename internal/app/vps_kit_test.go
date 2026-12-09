@@ -304,13 +304,22 @@ if [[ "${1:-}" == "app" && "${2:-}" == "info" ]]; then
   prof="${3:-}"
   prof_lc="$(tr '[:upper:]' '[:lower:]' <<< "$prof")"
   if [[ "$prof_lc" == "openssh" || "$prof_lc" == "ssh" ]]; then
-    printf 'Profile: %s\nTitle: SSH\n\nPorts:\n  22/tcp\n' "$prof"
+    printf 'Profile: %s\nTitle: SSH\nDescription: OpenSSH server\n\nPort:\n  22/tcp\n' "$prof"
     exit 0
   fi
   if [[ -n "${MOCK_UFW_APPS:-}" ]]; then
     found_ports="$(awk -F'=' -v want="$prof_lc" 'tolower($1) == want { print $2; exit }' <<< "$MOCK_UFW_APPS")"
     if [[ -n "$found_ports" ]]; then
-      printf 'Profile: %s\nTitle: Custom\n\nPorts:\n  %s\n' "$prof" "$found_ports"
+      if [[ "$found_ports" == *"|"* || "$found_ports" == *","* ]]; then
+        hdr="Ports:"
+      else
+        hdr="Port:"
+      fi
+      printf 'Profile: %s\nTitle: Custom\nDescription: Custom UFW profile\n\n%s\n' "$prof" "$hdr"
+      IFS='|' read -r -a p_arr <<< "$found_ports"
+      for p_item in "${p_arr[@]}"; do
+        printf '  %s\n' "$p_item"
+      done
       exit 0
     fi
   fi
@@ -828,18 +837,22 @@ fi
 		t.Fatalf("expected ambiguous interface-bound IPv6 SSH rule to abort before enabling UFW, got err=%v enabled=%q out=%s", err, string(enBytes), out)
 	}
 
-	// 12. Codex 2401b4c #4: Arbitrarily named UFW application profiles are resolved via 'ufw app info <profile>':
-	//     - CustomEdgeGateway (80,443/tcp) -> aborts!
-	//     - CustomNodeExporter (9100/tcp)  -> succeeds!
-	//     - UnknownProfile (app info fails) -> aborts fail-closed!
-	customAppsEnv := "MOCK_UFW_APPS=CustomEdgeGateway=80,443/tcp\nCustomNodeExporter=9100/tcp"
+	// 12. Codex 2401b4c #4 + e4ec7b5: UFW 0.36.2 prints singular 'Port:' for single-port profiles
+	//     and plural 'Ports:' for comma-separated or multi-line ('|') profiles:
+	//     * OpenSSH alone (Port: 22/tcp)               -> succeeds!
+	//     * CustomNodeExporter (Port: 9100/tcp)        -> succeeds!
+	//     * CustomSingleHTTPS (Port: 443/tcp)          -> aborts as conflict!
+	//     * CustomEdgeGateway (Ports: 80,443/tcp)      -> aborts as conflict!
+	//     * CustomSplitWeb (Ports: 80/tcp + 443/tcp)   -> aborts as conflict!
+	//     * MysteryUnregisteredApp (app info fails)    -> aborts fail-closed!
+	customAppsEnv := "MOCK_UFW_APPS=CustomEdgeGateway=80,443/tcp\nCustomSingleHTTPS=443/tcp\nCustomSplitWeb=80/tcp|443/tcp\nCustomNodeExporter=9100/tcp"
+
 	setUFW(false,
 		[2]string{"ufw allow OpenSSH", "OpenSSH ALLOW IN Anywhere"},
-		[2]string{"ufw allow CustomEdgeGateway", "CustomEdgeGateway ALLOW IN Anywhere"},
 	)
 	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
-	if err == nil || strings.Contains(out, "Firewall updated") {
-		t.Fatalf("expected custom UFW profile on 80,443/tcp to abort via 'ufw app info', got err=%v out=%s", err, out)
+	if err != nil {
+		t.Fatalf("expected single-port OpenSSH profile ('Port: 22/tcp') to succeed, got err=%v\n%s", err, out)
 	}
 
 	setUFW(false,
@@ -848,7 +861,34 @@ fi
 	)
 	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
 	if err != nil {
-		t.Fatalf("expected custom UFW profile on 9100/tcp to succeed via 'ufw app info', got err=%v\n%s", err, out)
+		t.Fatalf("expected single-port custom UFW profile on 9100/tcp ('Port:') to succeed, got err=%v\n%s", err, out)
+	}
+
+	setUFW(false,
+		[2]string{"ufw allow OpenSSH", "OpenSSH ALLOW IN Anywhere"},
+		[2]string{"ufw allow CustomSingleHTTPS", "CustomSingleHTTPS ALLOW IN Anywhere"},
+	)
+	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected single-port custom UFW profile on 443/tcp ('Port:') to abort as conflict, got err=%v out=%s", err, out)
+	}
+
+	setUFW(false,
+		[2]string{"ufw allow OpenSSH", "OpenSSH ALLOW IN Anywhere"},
+		[2]string{"ufw allow CustomEdgeGateway", "CustomEdgeGateway ALLOW IN Anywhere"},
+	)
+	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected multi-port custom UFW profile on 80,443/tcp ('Ports:') to abort as conflict, got err=%v out=%s", err, out)
+	}
+
+	setUFW(false,
+		[2]string{"ufw allow OpenSSH", "OpenSSH ALLOW IN Anywhere"},
+		[2]string{"ufw allow CustomSplitWeb", "CustomSplitWeb ALLOW IN Anywhere"},
+	)
+	out, err = runFW([]string{"SSHD_BIN=" + filepath.Join(binDir, "sshd"), "MOCK_SSHD_PORT=22", customAppsEnv})
+	if err == nil || strings.Contains(out, "Firewall updated") {
+		t.Fatalf("expected multi-line custom UFW profile on 80/tcp|443/tcp ('Ports:') to abort as conflict, got err=%v out=%s", err, out)
 	}
 
 	setUFW(false,
