@@ -17,7 +17,7 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race -count=1 ./...
-      - run: node --test scripts/test-extension.mjs
+      - run: node --test scripts/test-extension.mjs scripts/test-panel.mjs
 
   macos:
     needs: [test]
