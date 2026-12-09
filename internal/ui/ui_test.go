@@ -142,4 +142,16 @@ func TestTelegramTextHasNoAddresses(t *testing.T) {
 	if _, ok := TelegramText(guard.Event{Kind: guard.EvAutoAllowed, IP: "1.2.3.4", Notify: true}); ok {
 		t.Fatal("first-run event sent to Telegram")
 	}
+
+	// Country-only route bypass (e.g. Antigravity with empty RouteIP) must not format "(, 🇷🇺 Россия)".
+	Lang, useFlags = "ru", true
+	_, body, ok := Notification(guard.Event{
+		Kind: guard.EvFrozen, Reason: guard.RouteBypass,
+		IP: "64.49.12.139", Country: "US",
+		RouteService: "Antigravity", RouteIP: "", RouteCountry: "RU",
+		Apps: []string{"Antigravity"}, Dur: 20 * time.Second, Notify: true,
+	})
+	if !ok || strings.Contains(body, "(,") || !strings.Contains(body, "Antigravity (🇷🇺 Россия)") {
+		t.Fatalf("unexpected country-only RouteBypass notification: %q", body)
+	}
 }

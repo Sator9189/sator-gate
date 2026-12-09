@@ -38,6 +38,11 @@ func (a Allow) Matches(ip, country string) bool {
 			return true
 		}
 	}
+	return a.MatchesCountry(country)
+}
+
+// MatchesCountry reports whether a two-letter country code is on the country allow-list.
+func (a Allow) MatchesCountry(country string) bool {
 	return country != "" && slices.Contains(a.Countries, strings.ToUpper(country))
 }
 

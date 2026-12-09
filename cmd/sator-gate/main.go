@@ -322,7 +322,7 @@ func allow(cfg *config.Config, args []string) error {
 			targets := netwatch.TargetsForConfig(cfg.Apps, cfg.CustomApps)
 			routes := netwatch.CheckRoutes(ctx, targets, 5*time.Second)
 			ip, _, votes, others := netwatch.ConsensusRouteIP(routes)
-			need := min(max(1, cfg.MinAgree), len(targets))
+			need := min(max(1, cfg.MinAgree), max(1, netwatch.CountIPTargets(targets)))
 			if ip == "" {
 				return errors.New("AI routes unreachable: nothing to allow")
 			}

@@ -27,8 +27,8 @@ const (
 	EvUnpaused
 	EvAllowedIP
 	EvAllowedCountry
-	EvDNSLeak // DNS resolver is elsewhere than the VPN (dns_check: warn)
-	EvTrusted // on a trusted network (or it was just added)
+	EvDNSLeak   // DNS resolver is elsewhere than the VPN (dns_check: warn)
+	EvTrusted   // on a trusted network (or it was just added)
 	EvIntelWarn // IP reputation or timezone warning (ip_intel_mode: warn)
 )
 
@@ -39,19 +39,19 @@ type FrozenPID struct {
 }
 
 type Event struct {
-	At                                time.Time
-	Kind                              EventKind
-	Reason                            Reason
-	IP, Country                       string
-	IP6, Country6                     string
-	Others                            []string
-	DNS, DNSCountry                   string
+	At                                  time.Time
+	Kind                                EventKind
+	Reason                              Reason
+	IP, Country                         string
+	IP6, Country6                       string
+	Others                              []string
+	DNS, DNSCountry                     string
 	RouteService, RouteIP, RouteCountry string
-	Intel                             IntelInfo
-	Network                           string
-	Apps                              []string
-	Dur                               time.Duration
-	Notify                            bool // worth a system notification, not just a line in the history
+	Intel                               IntelInfo
+	Network                             string
+	Apps                                []string
+	Dur                                 time.Duration
+	Notify                              bool // worth a system notification, not just a line in the history
 }
 
 // GroupState is one set of apps sharing rules, for the panel.
@@ -71,6 +71,8 @@ type Snapshot struct {
 	Reason                  Reason
 	IP, Country             string
 	DirectIP, DirectCountry string
+	DirectIPChanged         bool
+	PrevDirectIP            string
 	IP6, Country6           string
 	IP6Failed               bool     // IPv6 check was enabled, but all IPv6 probes failed/timed out
 	Others                  []string // addresses other IP services reported
@@ -87,7 +89,7 @@ type Snapshot struct {
 	AllowedNow              bool          // the shared rules allow the current network
 	GraceLeft               time.Duration // shortest time until apps are closed
 	PausedUntil             time.Time     // zero if not paused
-	Running                 []procs.Proc      // protected apps' processes right now
+	Running                 []procs.Proc  // protected apps' processes right now
 	Frozen                  int
 	FrozenPIDs              []FrozenPID       // processes stopped by SATOR Gate itself
 	FrozenApps              map[string]bool   // AppIDs that have at least one actually frozen process
@@ -149,14 +151,26 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		gs.Running = procs.AppNames(gr.running)
 		s.Running = append(s.Running, gr.running...)
 		s.Frozen += len(gr.frozen)
+		hasEgress := g.ip != "" || g.hasLiveCountryOnlyRoute()
 		if gr.key == "" {
-			s.AllowedNow = g.ip != "" && !g.offline && g.verdict(gr) == NoReason
+			s.AllowedNow = hasEgress && !g.offline && g.verdict(gr) == NoReason
+		}
+		if gr.key == "" && len(gr.tgts) == 0 && len(g.groups) > 1 {
+			s.Groups = append(s.Groups, gs)
+			continue
 		}
 		if first || worse(gr.status, s.Status) || (gr.status == Suspect && s.Status == Suspect && gs.GraceLeft < s.GraceLeft) {
 			s.Status, s.Reason, s.GraceLeft = gr.status, gr.reason, gs.GraceLeft
 			first = false
 		}
 		s.Groups = append(s.Groups, gs)
+	}
+	if len(g.groups) > 1 && len(g.groups[0].tgts) == 0 {
+		s.AllowedNow = (g.ip != "" || g.hasLiveCountryOnlyRoute()) && !g.offline && s.Status == OK
+	}
+	if g.cfg.SplitMode && g.directIPChanged && !s.AllowedNow && !s.Paused() {
+		s.DirectIPChanged = true
+		s.PrevDirectIP = g.prevDirectIP
 	}
 	return s
 }
@@ -175,10 +189,10 @@ func (s Snapshot) key() string {
 	for _, gr := range s.Groups {
 		fmt.Fprintf(&b, "%d%d%d%v;", gr.Status, gr.Reason, int(gr.GraceLeft.Seconds()), gr.Running)
 	}
-	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%s|%t|%s|%t|%d",
+	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%t|%s|%s|%t|%s|%t|%d",
 		s.Config.Allow, s.Config.Apps, len(s.Config.CustomApps), s.Config.AppRules, s.Config.TrustedNetworks, s.Routes,
 		s.Config.NeverClose, s.Config.RouteCheck, s.Config.SplitMode, s.Config.IPIntelCheck, s.Config.IPIntelMode,
 		s.Config.Sound, s.Config.TelegramActions, s.Config.MenuBar,
-		s.DirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
+		s.DirectIP, s.DirectIPChanged, s.PrevDirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
 	return b.String()
 }

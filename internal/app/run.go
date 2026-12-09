@@ -130,11 +130,11 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			need := c.Need()
 			if c.SplitMode {
-				need = 1
+				v4, err4 = netwatch.PublicIPDirect(pctx, c.IPServices, httpTimeout, false, 1)
+				return
 			}
-			v4, err4 = netwatch.PublicIP(pctx, c.IPServices, httpTimeout, false, need)
+			v4, err4 = netwatch.PublicIP(pctx, c.IPServices, httpTimeout, false, c.Need())
 		}()
 
 		if c.CheckIPv6 && !c.SplitMode {
@@ -169,76 +169,9 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 			return // cancelled because network or config changed
 		}
 
-		rIP, rCC, rVotes, rOthers := netwatch.ConsensusRouteIP(routeChecks)
-
-		if c.SplitMode {
-			if err4 == nil && v4.IP != "" {
-				res.DirectIP = v4.IP
-				res.DirectCountry = r.geo.Country(pctx, v4.IP, httpTimeout)
-			}
-			if rIP == "" {
-				res.Err = netwatch.ErrOffline
-			} else {
-				res.IP, res.Country, res.Votes, res.Others = rIP, rCC, rVotes, rOthers
-				if res.Country == "" {
-					res.Country = r.geo.Country(pctx, res.IP, httpTimeout)
-				}
-			}
-		} else {
-			res.IP, res.Votes, res.Others, res.Err = v4.IP, v4.Votes, v4.Others, err4
-			// Channel priority & China/DPI resilience: if generic IP services timed out or fell
-			// short of min_agree (with zero conflicting IPs), trust unanimous AI route traces
-			// from the user's enabled AI services (Cloudflare /cdn-cgi/trace).
-			if c.RouteCheck && len(routeChecks) > 0 && rIP != "" && len(rOthers) == 0 {
-				allAI := rVotes == len(routeChecks)
-				if res.Err != nil {
-					res.Err = nil
-					res.IP = rIP
-					res.Country = rCC
-					res.Votes = rVotes
-					if allAI && res.Votes < c.Need() {
-						res.Votes = c.Need()
-					}
-					res.Others = nil
-				} else if res.Votes < c.Need() && len(res.Others) == 0 && rIP == res.IP {
-					res.Votes += rVotes
-					if allAI && res.Votes < c.Need() {
-						res.Votes = c.Need()
-					}
-					if res.Country == "" {
-						res.Country = rCC
-					}
-				}
-			}
-			if res.Err == nil && res.Country == "" {
-				res.Country = r.geo.Country(pctx, res.IP, httpTimeout)
-			}
-		}
-
-		if res.DNS != "" {
-			res.DNSCountry = r.geo.Country(pctx, res.DNS, httpTimeout)
-		}
-		if err6 == nil {
-			res.IP6 = v6.IP
-			res.IP6Others = v6.Others
-			res.Country6 = r.geo.Country(pctx, v6.IP, httpTimeout)
-		} else if c.CheckIPv6 && !c.SplitMode {
-			res.IP6Failed = true
-		}
-		if len(routeChecks) > 0 {
-			res.Routes = make([]guard.RouteResult, 0, len(routeChecks))
-			for _, rc := range routeChecks {
-				if rc.Error || rc.IP == "" {
-					res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, Error: true})
-					continue
-				}
-				cc := rc.Country
-				if cc == "" {
-					cc = r.geo.Country(pctx, rc.IP, httpTimeout)
-				}
-				res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, IP: rc.IP, Country: cc})
-			}
-		}
+		res = assembleProbeResult(c, res, v4, err4, v6, err6, routeChecks, func(ip string) string {
+			return r.geo.Country(pctx, ip, httpTimeout)
+		})
 
 		// Advisory IP intelligence never blocks urgent guard decisions: use cache
 		// immediately and warm unknown IPs asynchronously in the background.
@@ -263,6 +196,104 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 		case <-r.ctx.Done():
 		}
 	}()
+}
+
+func assembleProbeResult(
+	c *config.Config,
+	res guard.ProbeResult,
+	v4 netwatch.IPResult, err4 error,
+	v6 netwatch.IPResult, err6 error,
+	routeChecks []netwatch.RouteCheck,
+	countryOf func(string) string,
+) guard.ProbeResult {
+	rIP, rCC, rVotes, rOthers := netwatch.ConsensusRouteIP(routeChecks)
+
+	if c.SplitMode {
+		if err4 == nil && v4.IP != "" {
+			res.DirectIP = v4.IP
+			res.DirectCountry = countryOf(v4.IP)
+		}
+		if rIP == "" {
+			liveCC := ""
+			for _, rc := range routeChecks {
+				if !rc.Error && rc.CountryOnly && rc.Country != "" {
+					liveCC = rc.Country
+					break
+				}
+			}
+			if liveCC != "" {
+				res.Country = liveCC
+			} else {
+				res.Err = netwatch.ErrOffline
+			}
+		} else {
+			res.IP, res.Country, res.Votes, res.Others = rIP, rCC, rVotes, rOthers
+			if res.Country == "" {
+				res.Country = countryOf(res.IP)
+			}
+		}
+	} else {
+		res.IP, res.Votes, res.Others, res.Err = v4.IP, v4.Votes, v4.Others, err4
+		// Channel priority & China/DPI resilience: if generic IP services timed out or fell
+		// short of min_agree (with zero conflicting IPs), trust unanimous AI route traces
+		// from the user's enabled AI services (Cloudflare /cdn-cgi/trace).
+		ipRouteCount := 0
+		for _, rc := range routeChecks {
+			if !rc.CountryOnly {
+				ipRouteCount++
+			}
+		}
+		if c.RouteCheck && ipRouteCount > 0 && rIP != "" && len(rOthers) == 0 {
+			allAI := rVotes == ipRouteCount
+			if res.Err != nil {
+				res.Err = nil
+				res.IP = rIP
+				res.Country = rCC
+				res.Votes = rVotes
+				if allAI && res.Votes < c.Need() {
+					res.Votes = c.Need()
+				}
+				res.Others = nil
+			} else if res.Votes < c.Need() && len(res.Others) == 0 && rIP == res.IP {
+				res.Votes += rVotes
+				if allAI && res.Votes < c.Need() {
+					res.Votes = c.Need()
+				}
+				if res.Country == "" {
+					res.Country = rCC
+				}
+			}
+		}
+		if res.Err == nil && res.Country == "" && res.IP != "" {
+			res.Country = countryOf(res.IP)
+		}
+	}
+
+	if res.DNS != "" {
+		res.DNSCountry = countryOf(res.DNS)
+	}
+	if err6 == nil {
+		res.IP6 = v6.IP
+		res.IP6Others = v6.Others
+		res.Country6 = countryOf(v6.IP)
+	} else if c.CheckIPv6 && !c.SplitMode {
+		res.IP6Failed = true
+	}
+	if len(routeChecks) > 0 {
+		res.Routes = make([]guard.RouteResult, 0, len(routeChecks))
+		for _, rc := range routeChecks {
+			if rc.Error || (rc.IP == "" && rc.Country == "") {
+				res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, CountryOnly: rc.CountryOnly, Error: true})
+				continue
+			}
+			cc := rc.Country
+			if cc == "" && rc.IP != "" {
+				cc = countryOf(rc.IP)
+			}
+			res.Routes = append(res.Routes, guard.RouteResult{Service: rc.Service, IP: rc.IP, Country: cc, CountryOnly: rc.CountryOnly})
+		}
+	}
+	return res
 }
 
 func toGuardIntel(intel netwatch.IPIntel) guard.IntelInfo {

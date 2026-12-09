@@ -417,3 +417,93 @@ func TestExtActiveProcsEndpointAndRestoreLastGood(t *testing.T) {
 	}
 	Lang, config.CommentLang = "ru", "ru"
 }
+
+func TestServerExportMobileConfigAndDirectIPChangedState(t *testing.T) {
+	s, info, g := startServer(t)
+	exportDir := t.TempDir()
+	var revealed string
+	s.ExportDir = exportDir
+	s.RevealFunc = func(p string) error {
+		revealed = p
+		return nil
+	}
+
+	c := &http.Client{}
+	post := func(body string) (*http.Response, map[string]any) {
+		req, _ := http.NewRequest("POST", info.URL+"api/do", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(tokenHeader, info.Token)
+		req.Header.Set("Origin", strings.TrimSuffix(info.URL, "/"))
+		r, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		return r, m
+	}
+
+	// 1. Explicit fields (`preset`, `serverUrl`) and legacy fallback (`app`, `value`) both work.
+	r, m := post(`{"op":"export_mobileconfig","preset":"cloudflare","serverUrl":""}`)
+	if r.StatusCode != 200 || m["ok"] != true || revealed == "" || m["path"] != revealed {
+		t.Fatalf("export_mobileconfig explicit fields failed: status=%d resp=%+v revealed=%q", r.StatusCode, m, revealed)
+	}
+	revealed = ""
+	rLegacy, mLegacy := post(`{"op":"export_mobileconfig","app":"quad9","value":""}`)
+	if rLegacy.StatusCode != 200 || mLegacy["ok"] != true || revealed == "" {
+		t.Fatalf("export_mobileconfig legacy fallback failed: status=%d resp=%+v", rLegacy.StatusCode, mLegacy)
+	}
+
+	// 2. Invalid custom URL rejected with 400.
+	rBad, _ := post(`{"op":"export_mobileconfig","preset":"custom","serverUrl":"http://plain.example"}`)
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for plain http DoH, got %d", rBad.StatusCode)
+	}
+
+	// 3. Switch to split_mode and trigger DirectIP change -> /api/state exposes directIpChanged.
+	now := time.Now()
+	_ = g.Update(now, func(cfg *config.Config) { cfg.SplitMode = true })
+	g.HandleProbe(now, guard.ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []guard.RouteResult{{Service: "Claude", IP: "64.137.54.87", Country: "NL"}},
+	})
+	g.HandleProbe(now.Add(time.Second), guard.ProbeResult{
+		IP: "95.165.99.2", Country: "RU", Votes: 2,
+		DirectIP: "95.165.99.2", DirectCountry: "RU",
+		Routes: []guard.RouteResult{{Service: "Claude", IP: "95.165.99.2", Country: "RU"}},
+	})
+
+	reqState, _ := http.NewRequest("GET", info.URL+"api/state", nil)
+	reqState.Header.Set(tokenHeader, info.Token)
+	rs, err := c.Do(reqState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Body.Close()
+	var st map[string]any
+	_ = json.NewDecoder(rs.Body).Decode(&st)
+	if st["directIpChanged"] != true || st["prevDirectIp"] != "95.165.10.1" || st["directIp"] != "95.165.99.2" {
+		t.Fatalf("expected directIpChanged in /api/state, got changed=%v prev=%v cur=%v", st["directIpChanged"], st["prevDirectIp"], st["directIp"])
+	}
+	if groups, ok := st["vpsGroups"].([]any); !ok || len(groups) != 8 {
+		t.Fatalf("expected 8 vpsGroups in /api/state, got %#v", st["vpsGroups"])
+	}
+
+	// 4. export_vps_kit supports explicit (`vpsIp`, `clientIp`) and legacy (`value`, `app`) fields; missing client IP is rejected with 400.
+	revealed = ""
+	rVPSBad, _ := post(`{"op":"export_vps_kit","vpsIp":"203.0.113.10","clientIp":"","groups":["claude"]}`)
+	if rVPSBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when client IP missing for VPS firewall, got %d", rVPSBad.StatusCode)
+	}
+	rVPS, mVPS := post(`{"op":"export_vps_kit","vpsIp":"203.0.113.10","clientIp":"95.165.12.44","groups":["claude","cursor","google_ai"]}`)
+	if rVPS.StatusCode != 200 || mVPS["ok"] != true || revealed == "" || mVPS["path"] != revealed {
+		t.Fatalf("export_vps_kit explicit fields failed: status=%d resp=%+v revealed=%q", rVPS.StatusCode, mVPS, revealed)
+	}
+	revealed = ""
+	rVPSLegacy, mVPSLegacy := post(`{"op":"export_vps_kit","value":"203.0.113.10","app":"95.165.12.44","groups":["claude"]}`)
+	if rVPSLegacy.StatusCode != 200 || mVPSLegacy["ok"] != true || revealed == "" {
+		t.Fatalf("export_vps_kit legacy fallback failed: status=%d resp=%+v", rVPSLegacy.StatusCode, mVPSLegacy)
+	}
+}

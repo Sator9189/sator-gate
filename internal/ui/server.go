@@ -44,6 +44,8 @@ type Server struct {
 	UpdateInfo      func() UpdateInfo
 	InstallUpdate   func()
 	OpenPanel       func(page string)
+	ExportDir       string             // optional override for .mobileconfig export; defaults to ~/Downloads
+	RevealFunc      func(string) error // optional override for Reveal; defaults to app.Reveal
 
 	news *whatsNew
 
@@ -519,6 +521,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"enforceError": snap.EnforceErr, "configReadOnly": snap.ConfigReadOnly,
 		"graceLeft": int(snap.GraceLeft.Seconds()), "paused": snap.Paused(), "pausedUntil": pausedUntil,
 		"ip": snap.IP, "country": countryOf(snap.Country), "directIp": snap.DirectIP, "directCountry": countryOf(snap.DirectCountry),
+		"directIpChanged": snap.DirectIPChanged, "prevDirectIp": snap.PrevDirectIP,
 		"ip6": snap.IP6, "country6": countryOf(snap.Country6), "ip6Failed": snap.IP6Failed,
 		"others": snap.Others, "offline": snap.Offline, "allowedNow": snap.AllowedNow,
 		"dns": snap.DNS, "dnsCountry": countryOf(snap.DNSCountry), "dnsLeak": snap.DNSLeak,
@@ -546,6 +549,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"usagePing":  cfg.UsagePing,
 		"leaks":      s.leaks(),
 		"telegram":   map[string]any{"linked": tgLinked, "waiting": s.waitingTG(), "lastErr": tgLastErr, "lastSent": tgSentStr},
+		"vpsGroups":  app.VPSDomainGroups(),
 		"paths":      map[string]string{"config": app.ConfigPath(), "log": app.LogPath()},
 	})
 }
@@ -630,9 +634,14 @@ type action struct {
 	Op        string          `json:"op"`
 	Value     string          `json:"value"`
 	App       string          `json:"app"`
+	Preset    string          `json:"preset"`
+	ServerURL string          `json:"serverUrl"`
+	VPSIP     string          `json:"vpsIp"`
+	ClientIP  string          `json:"clientIp"`
 	Minutes   int             `json:"minutes"`
 	IPs       []string        `json:"ips"`
 	Countries []string        `json:"countries"`
+	Groups    []string        `json:"groups"`
 	Settings  json.RawMessage `json:"settings"`
 }
 
@@ -652,6 +661,60 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "chatId": id, "label": label})
+		return
+	}
+	if a.Op == "export_mobileconfig" {
+		preset := strings.TrimSpace(a.Preset)
+		if preset == "" {
+			preset = a.App
+		}
+		serverURL := strings.TrimSpace(a.ServerURL)
+		if serverURL == "" {
+			serverURL = a.Value
+		}
+		path, err := app.SaveMobileConfig(app.MobileConfigOptions{
+			Preset:    preset,
+			ServerURL: serverURL,
+		}, s.ExportDir)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		reveal := s.RevealFunc
+		if reveal == nil {
+			reveal = app.Reveal
+		}
+		_ = reveal(path)
+		writeJSON(w, map[string]any{"ok": true, "path": path})
+		return
+	}
+	if a.Op == "export_vps_kit" {
+		vpsIP := strings.TrimSpace(a.VPSIP)
+		if vpsIP == "" {
+			vpsIP = a.Value
+		}
+		clientIP := strings.TrimSpace(a.ClientIP)
+		if clientIP == "" {
+			clientIP = a.App
+		}
+		path, count, err := app.SaveVPSKit(app.VPSKitOptions{
+			VPSIP:    vpsIP,
+			ClientIP: clientIP,
+			Groups:   a.Groups,
+			Lang:     Lang,
+		}, s.ExportDir)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		reveal := s.RevealFunc
+		if reveal == nil {
+			reveal = app.Reveal
+		}
+		_ = reveal(path)
+		writeJSON(w, map[string]any{"ok": true, "path": path, "domains": count})
 		return
 	}
 	if err := s.apply(a); err != nil {

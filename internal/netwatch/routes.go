@@ -14,35 +14,62 @@ import (
 	"github.com/sator/sator-gate/internal/config"
 )
 
-// RouteTarget is an AI endpoint exposing Cloudflare /cdn-cgi/trace so SATOR Gate
-// can verify which egress IP the AI service itself observes.
+// RouteTarget is an AI endpoint used by SATOR Gate to verify which egress IP
+// or country the AI service itself observes.
+// When CountryOnly is true, the probe uses a lightweight HEAD request and reads
+// the country code from the X-Country HTTP response header (used for Google / Antigravity).
 type RouteTarget struct {
-	Service string
-	URL     string
+	Service     string
+	URL         string
+	CountryOnly bool
 }
 
 // RouteCheck is one AI service route observation.
 type RouteCheck struct {
-	Service string `json:"service"`
-	IP      string `json:"ip"`
-	Country string `json:"country,omitempty"`
-	Error   bool   `json:"error,omitempty"`
+	Service     string `json:"service"`
+	IP          string `json:"ip"`
+	Country     string `json:"country,omitempty"`
+	CountryOnly bool   `json:"countryOnly,omitempty"`
+	Error       bool   `json:"error,omitempty"`
 }
+
+var (
+	targetClaude      = RouteTarget{Service: "Claude", URL: "https://claude.ai/cdn-cgi/trace"}
+	targetChatGPT     = RouteTarget{Service: "ChatGPT", URL: "https://chatgpt.com/cdn-cgi/trace"}
+	targetCursor      = RouteTarget{Service: "Cursor", URL: "https://downloads.cursor.com/cdn-cgi/trace"}
+	targetAntigravity = RouteTarget{Service: "Antigravity", URL: "https://clientservices.googleapis.com/chrome-variations/seed?osname=mac&channel=stable&milestone=130", CountryOnly: true}
+	targetPerplexity  = RouteTarget{Service: "Perplexity", URL: "https://www.perplexity.ai/cdn-cgi/trace"}
+	targetKimi        = RouteTarget{Service: "Kimi", URL: "https://www.kimi.com/cdn-cgi/trace"}
+	targetGrok        = RouteTarget{Service: "Grok", URL: "https://grok.com/cdn-cgi/trace"}
+)
 
 var DefaultRouteTargets = []RouteTarget{
-	{Service: "Claude", URL: "https://claude.ai/cdn-cgi/trace"},
-	{Service: "ChatGPT", URL: "https://chatgpt.com/cdn-cgi/trace"},
-	{Service: "Perplexity", URL: "https://www.perplexity.ai/cdn-cgi/trace"},
+	targetClaude,
+	targetChatGPT,
+	targetPerplexity,
 }
 
-// TargetsForApps returns Cloudflare trace endpoints strictly for the enabled AI apps
+// DiagnosticRouteTargets is the verified catalog of AI endpoints used for
+// the route map on the Leak check screen (Cloudflare trace + Google X-Country).
+var DiagnosticRouteTargets = []RouteTarget{
+	targetClaude,
+	targetChatGPT,
+	targetCursor,
+	targetAntigravity,
+	targetPerplexity,
+	targetKimi,
+	targetGrok,
+}
+
+// TargetsForApps returns route check endpoints strictly for the enabled AI apps
 // (avoiding unnecessary probes to unused services). If no enabled app has a dedicated
-// trace endpoint, it falls back to Claude + ChatGPT; if ids is empty, DefaultRouteTargets.
+// IP trace endpoint, it ensures Claude + ChatGPT are included so IP consensus still works;
+// if ids is empty, DefaultRouteTargets is returned.
 func TargetsForApps(ids []string) []RouteTarget {
 	if len(ids) == 0 {
 		return append([]RouteTarget(nil), DefaultRouteTargets...)
 	}
-	var wantClaude, wantChatGPT, wantPerplexity, wantKimi, wantGrok bool
+	var wantClaude, wantChatGPT, wantCursor, wantAntigravity, wantPerplexity, wantKimi, wantGrok bool
 	for _, raw := range ids {
 		id := strings.ToLower(strings.TrimSpace(raw))
 		switch {
@@ -50,6 +77,10 @@ func TargetsForApps(ids []string) []RouteTarget {
 			wantClaude = true
 		case id == "chatgpt" || id == "codex" || strings.Contains(id, "/chatgpt.app/") || strings.Contains(id, "/codex.app/"):
 			wantChatGPT = true
+		case id == "cursor" || strings.Contains(id, "/cursor.app/"):
+			wantCursor = true
+		case id == "antigravity" || id == "gemini" || strings.Contains(id, "/antigravity.app/"):
+			wantAntigravity = true
 		case id == "perplexity" || strings.Contains(id, "/perplexity.app/"):
 			wantPerplexity = true
 		case id == "kimi" || id == "kimi code" || strings.Contains(id, "/.kimi-code/") || strings.Contains(id, "/kimi code.app/") || strings.Contains(id, "/kimi.app/"):
@@ -59,23 +90,36 @@ func TargetsForApps(ids []string) []RouteTarget {
 		}
 	}
 	var out []RouteTarget
+	hasIPTarget := false
 	if wantClaude {
-		out = append(out, DefaultRouteTargets[0])
+		out = append(out, targetClaude)
+		hasIPTarget = true
 	}
 	if wantChatGPT {
-		out = append(out, DefaultRouteTargets[1])
+		out = append(out, targetChatGPT)
+		hasIPTarget = true
+	}
+	if wantCursor {
+		out = append(out, targetCursor)
+		hasIPTarget = true
 	}
 	if wantPerplexity {
-		out = append(out, DefaultRouteTargets[2])
+		out = append(out, targetPerplexity)
+		hasIPTarget = true
 	}
 	if wantKimi {
-		out = append(out, RouteTarget{Service: "Kimi", URL: "https://www.kimi.com/cdn-cgi/trace"})
+		out = append(out, targetKimi)
+		hasIPTarget = true
 	}
 	if wantGrok {
-		out = append(out, RouteTarget{Service: "Grok", URL: "https://grok.com/cdn-cgi/trace"})
+		out = append(out, targetGrok)
+		hasIPTarget = true
 	}
-	if len(out) == 0 {
-		return []RouteTarget{DefaultRouteTargets[0], DefaultRouteTargets[1]}
+	if !hasIPTarget {
+		out = append(out, targetClaude, targetChatGPT)
+	}
+	if wantAntigravity {
+		out = append(out, targetAntigravity)
 	}
 	return out
 }
@@ -89,6 +133,17 @@ func TargetsForConfig(apps []string, custom []config.CustomApp) []RouteTarget {
 		ids = append(ids, a.Match...)
 	}
 	return TargetsForApps(ids)
+}
+
+// CountIPTargets returns how many targets report an IPv4/IPv6 address (excluding CountryOnly probes).
+func CountIPTargets(targets []RouteTarget) int {
+	n := 0
+	for _, t := range targets {
+		if !t.CountryOnly {
+			n++
+		}
+	}
+	return n
 }
 
 // CheckRoutes queries each AI trace endpoint concurrently using the current
@@ -107,8 +162,12 @@ func CheckRoutes(ctx context.Context, targets []RouteTarget, timeout time.Durati
 		wg.Add(1)
 		go func(idx int, t RouteTarget) {
 			defer wg.Done()
-			res := RouteCheck{Service: t.Service, Error: true}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
+			res := RouteCheck{Service: t.Service, CountryOnly: t.CountryOnly, Error: true}
+			method := http.MethodGet
+			if t.CountryOnly {
+				method = http.MethodHead
+			}
+			req, err := http.NewRequestWithContext(ctx, method, t.URL, nil)
 			if err != nil {
 				out[idx] = res
 				return
@@ -122,6 +181,15 @@ func CheckRoutes(ctx context.Context, targets []RouteTarget, timeout time.Durati
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				out[idx] = res
+				return
+			}
+			if t.CountryOnly {
+				cc := parseCountryHeader(resp.Header.Get("X-Country"))
+				if cc == "" {
+					out[idx] = res
+					return
+				}
+				out[idx] = RouteCheck{Service: t.Service, Country: cc, CountryOnly: true}
 				return
 			}
 			b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -171,6 +239,14 @@ func ConsensusRouteIP(routes []RouteCheck) (ip, country string, votes int, other
 	}
 	sort.Strings(others)
 	return ip, country, votes, others
+}
+
+func parseCountryHeader(raw string) string {
+	v := strings.ToUpper(strings.TrimSpace(raw))
+	if len(v) == 2 && isLetters(v) && v != "XX" && v != "ZZ" && v != "T1" {
+		return v
+	}
+	return ""
 }
 
 func parseTrace(body string) (ip, loc string) {

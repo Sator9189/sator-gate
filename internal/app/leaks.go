@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/sator/sator-gate/internal/config"
+	"github.com/sator/sator-gate/internal/guard"
 	"github.com/sator/sator-gate/internal/netwatch"
 )
 
@@ -26,20 +28,46 @@ type LeakReport struct {
 }
 
 // LeakIP is one address with its country and whether the shared rules allow it.
+// For CountryOnly probes (e.g. Google X-Country for Antigravity), UnverifiedIP is
+// true when the country is foreign and non-leaking, yet not covered by an explicit
+// country rule (for instance, under an IP-only allowlist where the exact egress IP is hidden).
 type LeakIP struct {
-	Service string `json:"service,omitempty"`
-	IP      string `json:"ip"`
-	Country string `json:"country"`
-	Allowed bool   `json:"allowed"`
-	Error   bool   `json:"error,omitempty"`
+	Service      string `json:"service,omitempty"`
+	IP           string `json:"ip"`
+	Country      string `json:"country"`
+	CountryOnly  bool   `json:"countryOnly,omitempty"`
+	UnverifiedIP bool   `json:"unverifiedIp,omitempty"`
+	Allowed      bool   `json:"allowed"`
+	Error        bool   `json:"error,omitempty"`
+}
+
+type leakDeps struct {
+	systemProxy func() *url.URL
+	eachService func(ctx context.Context, services []string, timeout time.Duration, v6, direct bool) []netwatch.Answer
+	checkRoutes func(ctx context.Context, targets []netwatch.RouteTarget, timeout time.Duration) []netwatch.RouteCheck
+	dnsResolver func(ctx context.Context) string
+	country     func(ctx context.Context, ip string, timeout time.Duration) string
+	lookupIntel func(ctx context.Context, ip string, timeout time.Duration) netwatch.IPIntel
 }
 
 // CheckLeaks runs the whole check; it takes a few seconds.
 func CheckLeaks(ctx context.Context, cfg *config.Config) LeakReport {
 	geo := netwatch.NewGeo()
+	intel := netwatch.NewIntel()
+	return checkLeaksWith(ctx, cfg, leakDeps{
+		systemProxy: netwatch.SystemProxy,
+		eachService: netwatch.EachService,
+		checkRoutes: netwatch.CheckRoutes,
+		dnsResolver: netwatch.DNSResolver,
+		country:     geo.Country,
+		lookupIntel: intel.Lookup,
+	})
+}
+
+func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakReport {
 	const timeout = 8 * time.Second
 	r := LeakReport{At: time.Now(), SplitMode: cfg.SplitMode}
-	if p := netwatch.SystemProxy(); p != nil {
+	if p := d.systemProxy(); p != nil {
 		r.Proxy = hostOf(p)
 	}
 	mark := func(as []netwatch.Answer) []LeakIP {
@@ -47,43 +75,106 @@ func CheckLeaks(ctx context.Context, cfg *config.Config) LeakReport {
 		for _, a := range as {
 			l := LeakIP{Service: a.Service, IP: a.IP, Error: a.Error}
 			if !a.Error {
-				l.Country = geo.Country(ctx, a.IP, timeout)
+				l.Country = d.country(ctx, a.IP, timeout)
 				l.Allowed = cfg.Allow.Matches(a.IP, l.Country)
 			}
 			out = append(out, l)
 		}
 		return out
 	}
-	r.V4 = mark(netwatch.EachService(ctx, cfg.IPServices, timeout, false, false))
-	if cfg.RouteCheck || cfg.SplitMode {
-		rts := netwatch.CheckRoutes(ctx, netwatch.TargetsForConfig(cfg.Apps, cfg.CustomApps), timeout)
-		r.Routes = make([]LeakIP, 0, len(rts))
+
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.V4 = mark(d.eachService(ctx, cfg.IPServices, timeout, false, false))
+	}()
+
+	// Always probe the verified AI catalog for the "Direct vs AI Routes" map.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rts := d.checkRoutes(ctx, netwatch.DiagnosticRouteTargets, timeout)
+		routes := make([]LeakIP, 0, len(rts))
 		for _, rt := range rts {
-			l := LeakIP{Service: "AI: " + rt.Service, IP: rt.IP, Country: rt.Country, Error: rt.Error || rt.IP == ""}
-			if !l.Error {
-				if l.Country == "" {
-					l.Country = geo.Country(ctx, l.IP, timeout)
-				}
-				l.Allowed = cfg.Allow.Matches(l.IP, l.Country)
+			hasVal := rt.IP != "" || (rt.CountryOnly && rt.Country != "")
+			l := LeakIP{
+				Service:     "AI: " + rt.Service,
+				IP:          rt.IP,
+				Country:     rt.Country,
+				CountryOnly: rt.CountryOnly,
+				Error:       rt.Error || !hasVal,
 			}
-			r.Routes = append(r.Routes, l)
+			if !l.Error && l.Country == "" && l.IP != "" {
+				l.Country = d.country(ctx, l.IP, timeout)
+			}
+			routes = append(routes, l)
 		}
-	}
+		r.Routes = routes
+	}()
+
 	if r.Proxy != "" {
-		// Two services are enough to see where the proxy-less traffic goes.
-		r.Direct = mark(netwatch.EachService(ctx, cfg.IPServices[:min(2, len(cfg.IPServices))], timeout, false, true))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Two services are enough to see where the proxy-less traffic goes.
+			r.Direct = mark(d.eachService(ctx, cfg.IPServices[:min(2, len(cfg.IPServices))], timeout, false, true))
+		}()
 	}
+
 	if cfg.CheckIPv6 && !cfg.SplitMode {
-		r.V6 = mark(netwatch.EachService(ctx, cfg.IPv6Services, timeout, true, false))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.V6 = mark(d.eachService(ctx, cfg.IPv6Services, timeout, true, false))
+		}()
 	} else {
 		r.V6Off = true
 	}
-	if cfg.DNSCheck != "off" && !cfg.SplitMode {
-		if ip := netwatch.DNSResolver(ctx); ip != "" {
-			c := geo.Country(ctx, ip, timeout)
-			r.DNS = &LeakIP{IP: ip, Country: c}
+
+	// Probe DNS resolver even in SplitMode during deep check to diagnose browser DoH bypassing Smart DNS.
+	if cfg.DNSCheck != "off" || cfg.SplitMode {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ip := d.dnsResolver(ctx); ip != "" {
+				c := d.country(ctx, ip, timeout)
+				r.DNS = &LeakIP{IP: ip, Country: c}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	// Use the exact same CountryOnly evaluator and inputs as Guard: direct/home country
+	// is supplied only in SplitMode (where Guard also measures DirectCountry).
+	homeCC := ""
+	if cfg.SplitMode {
+		directPool := r.V4
+		if r.Proxy != "" && len(r.Direct) > 0 {
+			for _, dAns := range r.Direct {
+				if !dAns.Error && dAns.Country != "" {
+					directPool = r.Direct
+					break
+				}
+			}
+		}
+		for _, a := range directPool {
+			if !a.Error && a.Country != "" {
+				homeCC = a.Country
+				break
+			}
 		}
 	}
+	for i := range r.Routes {
+		rt := &r.Routes[i]
+		if rt.Error {
+			continue
+		}
+		rt.Allowed, rt.UnverifiedIP = guard.EvalRouteForConfig(cfg, rt.Service, rt.IP, rt.Country, homeCC, rt.CountryOnly)
+	}
+
 	if cfg.IPIntelCheck {
 		exitIP := ""
 		if cfg.SplitMode {
@@ -103,7 +194,7 @@ func CheckLeaks(ctx context.Context, cfg *config.Config) LeakReport {
 			}
 		}
 		if exitIP != "" {
-			in := netwatch.NewIntel().Lookup(ctx, exitIP, timeout)
+			in := d.lookupIntel(ctx, exitIP, timeout)
 			if in.IP != "" {
 				r.Intel = &in
 			}

@@ -1,0 +1,98 @@
+[
+  {
+    "id": "claude",
+    "name": "Claude / Anthropic",
+    "default": true,
+    "domains": [
+      "claude.ai",
+      "anthropic.com",
+      "claude.com",
+      "claudeusercontent.com"
+    ]
+  },
+  {
+    "id": "chatgpt",
+    "name": "ChatGPT / OpenAI / Codex",
+    "default": true,
+    "domains": [
+      "chatgpt.com",
+      "openai.com",
+      "oaistatic.com",
+      "oaiusercontent.com"
+    ]
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "default": true,
+    "domains": [
+      "cursor.sh",
+      "cursor.com",
+      "cursorapi.com",
+      "cursor-cdn.com",
+      "cursorusercontent.com"
+    ]
+  },
+  {
+    "id": "google_ai",
+    "name": "Antigravity / Gemini / Google AI",
+    "default": true,
+    "domains": [
+      "antigravity.google",
+      "gemini.google.com",
+      "aistudio.google.com",
+      "makersuite.google.com",
+      "generativelanguage.googleapis.com",
+      "cloudcode-pa.googleapis.com",
+      "daily-cloudcode-pa.googleapis.com",
+      "aisandbox-pa.googleapis.com",
+      "deepmind.google",
+      "jules.google.com",
+      "labs.google",
+      "notebooklm.google.com",
+      "clientservices.googleapis.com"
+    ]
+  },
+  {
+    "id": "perplexity",
+    "name": "Perplexity",
+    "default": true,
+    "domains": [
+      "perplexity.ai",
+      "pplx.ai"
+    ]
+  },
+  {
+    "id": "kimi",
+    "name": "Kimi / Moonshot",
+    "default": false,
+    "domains": [
+      "kimi.com",
+      "moonshot.cn",
+      "moonshot.ai"
+    ]
+  },
+  {
+    "id": "grok",
+    "name": "Grok / xAI",
+    "default": false,
+    "domains": [
+      "grok.com",
+      "x.ai"
+    ]
+  },
+  {
+    "id": "design_dev",
+    "name": "Design & Dev (Notion, Figma, Miro, JetBrains)",
+    "default": false,
+    "domains": [
+      "notion.so",
+      "notion.site",
+      "figma.com",
+      "miro.com",
+      "jetbrains.com",
+      "jetbrains.ai",
+      "grazie.ai"
+    ]
+  }
+]

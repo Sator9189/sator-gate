@@ -142,6 +142,7 @@ svg.px { display: block; flex: none; shape-rendering: crispEdges; }
 .cps .tag.good::before { background: var(--ok); }
 .cps .tag.warn::before { background: var(--warn); }
 .cps .tag.warn { color: var(--text); font-weight: 600; }
+.cps .tag.wide { grid-column: 1 / -1; }
 
 /* apps */
 .lbl { font: 500 11px var(--mono); text-transform: uppercase; letter-spacing: .14em; color: var(--muted); margin: 16px 4px 8px; }

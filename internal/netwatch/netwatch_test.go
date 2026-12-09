@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -103,6 +104,38 @@ func TestPublicIPDetectsLateDisagreement(t *testing.T) {
 	}
 	if _, err := PublicIP(context.Background(), []string{bad.URL}, time.Second, false, 1); err != ErrOffline {
 		t.Fatalf("all bad: %v", err)
+	}
+}
+
+func TestPublicIPDirectBypassesSystemProxy(t *testing.T) {
+	directTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "95.165.12.44")
+	}))
+	defer directTarget.Close()
+
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "198.51.100.77")
+	}))
+	defer fakeProxy.Close()
+
+	proxyURL, err := url.Parse(fakeProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := systemProxy
+	systemProxy = func() *url.URL { return proxyURL }
+	defer func() { systemProxy = prev }()
+
+	// Regular PublicIP honors the active system proxy (HTTP target over HTTP proxy).
+	viaProxy, err := PublicIP(context.Background(), []string{directTarget.URL}, 2*time.Second, false, 1)
+	if err != nil || viaProxy.IP != "198.51.100.77" {
+		t.Fatalf("expected PublicIP to go via system proxy (198.51.100.77), got %+v err=%v", viaProxy, err)
+	}
+
+	// PublicIPDirect must bypass systemProxy and reach directTarget directly.
+	directRes, err := PublicIPDirect(context.Background(), []string{directTarget.URL}, 2*time.Second, false, 1)
+	if err != nil || directRes.IP != "95.165.12.44" {
+		t.Fatalf("expected PublicIPDirect to bypass proxy and return 95.165.12.44, got %+v err=%v", directRes, err)
 	}
 }
 

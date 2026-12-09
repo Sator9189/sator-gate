@@ -1073,7 +1073,7 @@ func TestNetworkChangeAndProbeStuckClearMeasurementsAndHoldPause(t *testing.T) {
 	// Fresh probe restores OK, then next periodic probe gets stuck (>30s): must clear measurements and pause.
 	h.probe("64.137.54.87", "NL")
 	h.want(OK)
-	h.step(6 * time.Second) // starts periodic probe
+	h.step(6 * time.Second)  // starts periodic probe
 	h.step(31 * time.Second) // exceeds probeStuck
 	h.want(Suspect)
 	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed || s.IP != "" || !h.p.frozen[claude.PID] {
@@ -1349,5 +1349,416 @@ func TestKimiGroupRouteFailed(t *testing.T) {
 	})
 	if h.p.frozen[claude.PID] || !h.p.frozen[kimiProc.PID] {
 		t.Fatalf("expected kimi frozen and claude running when only Kimi route failed: claude=%v kimi=%v", h.p.frozen[claude.PID], h.p.frozen[kimiProc.PID])
+	}
+}
+
+func TestSplitModeDirectIPChangedHint(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// 1. Initial OK state with home direct IP and US AI routes.
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	h.want(OK)
+	if s := h.g.Snapshot(h.now); s.DirectIPChanged || s.DirectIP != "95.165.10.1" {
+		t.Fatalf("unexpected initial split snapshot: changed=%v direct=%q", s.DirectIPChanged, s.DirectIP)
+	}
+
+	// 2. Home IP rotates and AI routes fall back to disallowed home IP -> DirectIPChanged=true.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "95.165.99.2", Country: "RU", Votes: 2,
+		DirectIP: "95.165.99.2", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "95.165.99.2", Country: "RU"},
+			{Service: "ChatGPT", IP: "95.165.99.2", Country: "RU"},
+		},
+	})
+	h.want(Suspect)
+	s := h.g.Snapshot(h.now)
+	if !s.DirectIPChanged || s.PrevDirectIP != "95.165.10.1" || s.DirectIP != "95.165.99.2" {
+		t.Fatalf("expected DirectIPChanged hint after home IP change: %+v", s)
+	}
+
+	// 3. User updates IP binding in Smart DNS -> AI routes recover to allowed IP -> hint clears.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.99.2", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	h.want(OK)
+	if s := h.g.Snapshot(h.now); s.DirectIPChanged || s.PrevDirectIP != "" {
+		t.Fatalf("expected DirectIPChanged cleared on recovery: changed=%v prev=%q", s.DirectIPChanged, s.PrevDirectIP)
+	}
+
+	// 4. Home IP rotates again and AI routes stop answering (ErrOffline) -> directIP & hint preserved after anti-flap retry.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{Err: errors.New("offline"), DirectIP: "95.165.100.3", DirectCountry: "RU"})
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{Err: errors.New("offline"), DirectIP: "95.165.100.3", DirectCountry: "RU"})
+	h.want(Suspect)
+	s = h.g.Snapshot(h.now)
+	if !s.DirectIPChanged || s.DirectIP != "95.165.100.3" || s.PrevDirectIP != "95.165.99.2" {
+		t.Fatalf("expected DirectIPChanged preserved on Smart DNS offline: changed=%v direct=%q prev=%q", s.DirectIPChanged, s.DirectIP, s.PrevDirectIP)
+	}
+}
+
+func TestAntigravityCountryOnlyRouteAndBypass(t *testing.T) {
+	// IP-only allowlist (no countries listed): Antigravity country-only route matching egress country must be OK,
+	// and a home country bypass must trigger RouteBypass.
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "64.49.12.139", Country: "US"},
+			{Service: "Antigravity", Country: "US", CountryOnly: true},
+		},
+	})
+	h.want(OK)
+
+	// Antigravity leaks through RU while Claude/Cursor stay US -> RouteBypass!
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "64.49.12.139", Country: "US"},
+			{Service: "Antigravity", Country: "RU", CountryOnly: true},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != RouteBypass {
+		t.Fatalf("expected RouteBypass when Antigravity exits via RU, got %v", s.Reason)
+	}
+
+	// Multi-country allowlist (US + NL): Claude/Cursor exit via US while Antigravity exits via NL -> must be OK!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"claude", "cursor", "antigravity"}
+		cfg.Allow.IPs = nil
+		cfg.Allow.Countries = []string{"US", "NL"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "64.49.12.139", Country: "US"},
+			{Service: "Antigravity", Country: "NL", CountryOnly: true},
+		},
+	})
+	h.want(OK)
+
+	// Geo-DB divergence: Allow=[NL], IP routes exit in NL, Google X-Country returns DE (foreign, non-home, non-geoblocked) -> must NOT freeze!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Allow.IPs = nil
+		cfg.Allow.Countries = []string{"NL"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Cursor", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	h.want(OK)
+
+	// Lone failure of CountryOnly Antigravity probe while IP routes are healthy must NOT freeze the group.
+	h.step(2 * time.Second)
+	failedAGOnly := ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Cursor", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Antigravity", CountryOnly: true, Error: true},
+		},
+	}
+	h.probeFull(failedAGOnly)
+	h.want(OK)
+	h.step(2 * time.Second)
+	h.probeFull(failedAGOnly)
+	h.want(OK)
+
+	// Persistent failure of a required IP route (Cursor) triggers 2s anti-flap retry, then pauses with Unconfirmed.
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.MinAgree = 1
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Cursor", IP: "64.137.54.87", Country: "NL"},
+		},
+	})
+	h.want(OK)
+
+	failedCursor := ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Cursor", Error: true},
+		},
+	}
+	h.step(2 * time.Second)
+	h.probeFull(failedCursor)
+	h.want(OK) // first transient miss tolerated
+	h.step(2 * time.Second)
+	h.probeFull(failedCursor)
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != Unconfirmed {
+		t.Fatalf("expected Unconfirmed on persistent protected IP route failure in SplitMode, got %v", s.Reason)
+	}
+}
+
+func TestSplitModeMultiAllowedIPsAndAppListInvalidation(t *testing.T) {
+	h := newHarness(t, "64.137.54.87", "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	c.MinAgree = 2
+	c.Apps = []string{"claude", "chatgpt"}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// Claude exits via allowed NL IP (1 vote) and ChatGPT exits via allowed US IP (1 vote):
+	// both are allowed and total allowed IP routes = 2 >= splitNeed(2) -> must be OK!
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		Others:   []string{"64.49.12.139"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	h.want(OK)
+
+	// Manual AllowCurrentIPErr still rejects ambiguous multi-IP egress so it never authorizes half of a split.
+	if err := h.g.AllowCurrentIPErr(h.now); err == nil {
+		t.Fatal("expected AllowCurrentIPErr to refuse ambiguous multi-IP split egress")
+	}
+
+	// Enabling a new protected AI app (Cursor) changes route targets -> must invalidate cached measurements immediately!
+	if err := h.g.ToggleApp(h.now, "cursor"); err != nil {
+		t.Fatal(err)
+	}
+	s := h.g.Snapshot(h.now)
+	if s.Status != Suspect || s.Reason != NetChanged || len(s.Routes) != 0 {
+		t.Fatalf("expected route cache invalidated on enabling Cursor, got status=%v reason=%v routes=%+v", s.Status, s.Reason, s.Routes)
+	}
+
+	// If one of the split IPs is NOT allowed, verdict must immediately report RouteBypass.
+	h.step(time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Others:   []string{"185.12.4.9"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "185.12.4.9", Country: "DE"},
+		},
+	})
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != RouteBypass {
+		t.Fatalf("expected RouteBypass when Cursor exits via unallowed IP, got %v", s.Reason)
+	}
+}
+
+func TestPerAppRulesDistinctAllowedExitsDoNotPauseEachOther(t *testing.T) {
+	codexProc := procs.Proc{PID: 501, Name: "codex", Path: "/usr/local/bin/codex"}
+	h := newHarness(t, "203.0.113.55")
+	h.p.procs = append(h.p.procs, codexProc, cursor)
+
+	c := h.g.cfg.Clone()
+	c.SplitMode = true
+	c.Apps = []string{"claude", "codex", "cursor"}
+	c.Allow = config.Allow{IPs: []string{"203.0.113.55"}} // shared rule for Cursor
+	c.AppRules = map[string]config.Allow{
+		"claude": {IPs: []string{"64.137.54.87"}}, // IP A only
+		"codex":  {IPs: []string{"64.49.12.139"}}, // IP B only
+	}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+
+	// 1. Each app exits via its own allowed IP (Claude -> A, Codex -> B, Cursor -> shared C): ALL three must run!
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		Others:   []string{"203.0.113.55", "64.49.12.139"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "203.0.113.55", Country: "DE"},
+		},
+	})
+	h.want(OK)
+	if h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] || h.p.frozen[cursor.PID] {
+		t.Fatalf("expected all 3 apps running on their own allowed exits, got frozen: claude=%v codex=%v cursor=%v",
+			h.p.frozen[claude.PID], h.p.frozen[codexProc.PID], h.p.frozen[cursor.PID])
+	}
+
+	// 2. Only Claude leaks to an unallowed IP while Codex and Cursor stay on their allowed exits:
+	//    ONLY Claude is paused; Codex and Cursor keep running!
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.49.12.139", Country: "US", Votes: 1,
+		Others:   []string{"185.12.4.9", "203.0.113.55"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "185.12.4.9", Country: "DE"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+			{Service: "Cursor", IP: "203.0.113.55", Country: "DE"},
+		},
+	})
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] || h.p.frozen[cursor.PID] {
+		t.Fatalf("expected ONLY claude frozen, got frozen: claude=%v codex=%v cursor=%v",
+			h.p.frozen[claude.PID], h.p.frozen[codexProc.PID], h.p.frozen[cursor.PID])
+	}
+
+	// 3. Also verify when ALL enabled apps have their own app_rules (empty shared group):
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"claude", "codex"}
+		cfg.Allow = config.Allow{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		Others:   []string{"64.49.12.139"},
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "ChatGPT", IP: "64.49.12.139", Country: "US"},
+		},
+	})
+	s := h.g.Snapshot(h.now)
+	if s.Status != OK || !s.AllowedNow || h.p.frozen[claude.PID] || h.p.frozen[codexProc.PID] {
+		t.Fatalf("expected OK & AllowedNow when all apps have satisfied app_rules, got status=%v allowedNow=%v", s.Status, s.AllowedNow)
+	}
+
+	// 4. Codex 1.4b: Dedicated Antigravity rule by exact IP (no countries) MUST NOT be confirmed by
+	//    another service's answer from an unrelated IP! Claude runs (OK), Antigravity stays paused (Unconfirmed).
+	agProc := procs.Proc{PID: 509, Name: "Antigravity", Path: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"}
+	h.p.procs = append(h.p.procs, agProc)
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"claude", "antigravity"}
+		cfg.Allow = config.Allow{}
+		cfg.AppRules = map[string]config.Allow{
+			"claude":      {IPs: []string{"64.137.54.87"}},
+			"antigravity": {IPs: []string{"185.10.10.10"}}, // exact IP only, zero countries
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 1,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "64.137.54.87", Country: "NL"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	sAG := h.g.Snapshot(h.now)
+	if sAG.Status != Suspect || sAG.Reason != Unconfirmed || h.p.frozen[claude.PID] || !h.p.frozen[agProc.PID] {
+		t.Fatalf("expected Claude running and Antigravity paused (Unconfirmed) on unconfirmed exact-IP app_rule, got status=%v reason=%v claudeFrozen=%v agFrozen=%v",
+			sAG.Status, sAG.Reason, h.p.frozen[claude.PID], h.p.frozen[agProc.PID])
+	}
+
+	// Once Antigravity's own rule specifies a country (e.g. DE, or NL soft country policy), Antigravity resumes!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.AppRules["antigravity"] = config.Allow{Countries: []string{"DE"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(time.Second)
+	sAG2 := h.g.Snapshot(h.now)
+	if sAG2.Status != OK || h.p.frozen[claude.PID] || h.p.frozen[agProc.PID] {
+		t.Fatalf("expected both Claude and Antigravity running once Antigravity uses a country rule, got status=%v agFrozen=%v",
+			sAG2.Status, h.p.frozen[agProc.PID])
+	}
+
+	// Empty Allow{} must never authorize a CountryOnly route.
+	if ok, unv := EvalCountryOnlyRoute(config.Allow{}, "DE", "RU"); ok || unv {
+		t.Fatalf("expected empty Allow{} to reject CountryOnly route, got ok=%v unv=%v", ok, unv)
+	}
+
+	// 5. Sole enabled Antigravity (cfg.Apps=["antigravity"], shared Allow):
+	//    fallback disabled Claude/ChatGPT probes must neither falsely confirm an exact-IP rule
+	//    nor falsely block Antigravity when Antigravity has a valid country rule and Claude is unrouted!
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Apps = []string{"antigravity"}
+		cfg.AppRules = nil
+		cfg.Allow = config.Allow{IPs: []string{"185.10.10.10"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "185.10.10.10", Country: "DE", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "185.10.10.10", Country: "DE"},
+			{Service: "ChatGPT", IP: "185.10.10.10", Country: "DE"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	if sSoleIP := h.g.Snapshot(h.now); sSoleIP.Status != Suspect || sSoleIP.Reason != Unconfirmed || !h.p.frozen[agProc.PID] {
+		t.Fatalf("expected sole Antigravity with exact-IP shared Allow to stay Unconfirmed despite fallback Claude probe, got status=%v reason=%v", sSoleIP.Status, sSoleIP.Reason)
+	}
+
+	if err := h.g.Update(h.now, func(cfg *config.Config) {
+		cfg.Allow = config.Allow{Countries: []string{"DE"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "95.165.10.1", Country: "RU", Votes: 2,
+		DirectIP: "95.165.10.1", DirectCountry: "RU",
+		Routes: []RouteResult{
+			{Service: "Claude", IP: "95.165.10.1", Country: "RU"},
+			{Service: "ChatGPT", IP: "95.165.10.1", Country: "RU"},
+			{Service: "Antigravity", Country: "DE", CountryOnly: true},
+		},
+	})
+	if sSoleCC := h.g.Snapshot(h.now); sSoleCC.Status != OK || h.p.frozen[agProc.PID] {
+		t.Fatalf("expected sole Antigravity with DE country rule to run even when disabled Claude goes direct RU, got status=%v reason=%v", sSoleCC.Status, sSoleCC.Reason)
 	}
 }

@@ -519,7 +519,10 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
   .scene .readout .pills { justify-content: flex-start; }
   .scene .readout .isp { white-space: normal; }
   .kpp { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .behind, .journal-top, .allow-grid, .mode-grid { grid-template-columns: 1fr; }
+  .behind, .journal-top, .allow-grid, .mode-grid, .dns-presets, .vps-inputs, .vps-groups { grid-template-columns: 1fr; }
+  .rm-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .rm-cc { grid-column: 1 / -1; }
+  .rm-st { justify-self: start; }
   .trust-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .allow-verdict { align-items: flex-start; }
   .rule { padding-left: 16px; }
@@ -575,7 +578,7 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
   padding: 10px 12px; border-radius: 12px; background: var(--cell-2);
   box-shadow: 0 0 0 1px var(--line) inset; min-width: 0;
 }
-.trust-cell .k { display: flex; align-items: center; gap: 7px; }
+.trust-cell .k { display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .trust-cell .k::before { content: ""; width: 7px; height: 7px; flex: none; background: var(--gray); }
 .trust-cell.ok .k::before { background: var(--ok); }
 .trust-cell.warn .k::before { background: var(--warn); }
@@ -586,6 +589,74 @@ input:focus, select:focus { outline: 2px solid var(--primary-ink); outline-offse
 .lk-table { width: 100%; border-collapse: collapse; font: 500 12.5px var(--mono); }
 .lk-table td { padding: 7px 8px; border-bottom: 1px dashed var(--line); }
 .lk-table tr:last-child td { border-bottom: 0; }
+
+/* ---------- route map (direct vs AI routes) ---------- */
+.rmap-card { margin-bottom: 14px; }
+.rmap-card.split-ok { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ok) 44%, transparent) inset, var(--lift); }
+.rmap-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.rmap-list { display: flex; flex-direction: column; gap: 6px; }
+.rm-row {
+  display: grid; grid-template-columns: minmax(170px, 1.35fr) minmax(132px, 1fr) minmax(110px, .9fr) auto;
+  align-items: center; gap: 8px 14px;
+  padding: 10px 12px; border-radius: 12px;
+  background: var(--cell-2); box-shadow: 0 0 0 1px var(--line) inset;
+}
+.rm-row.rm-direct { background: var(--soft); box-shadow: none; }
+.rm-row.rm-row-ok { box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 36%, transparent) inset; }
+.rm-svc b { font-weight: 600; font-size: 13.5px; }
+.rm-ip { font-size: 13px; word-break: break-all; }
+.rm-cc { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rm-st { justify-self: end; }
+.rmap-foot { margin-top: 10px; font-size: 12px; line-height: 1.45; color: var(--muted); }
+
+/* ---------- Smart DNS / DoH .mobileconfig generator ---------- */
+.dns-details { margin: 6px; }
+.dns-prof-body { padding: 4px 16px 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+.dns-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.dns-custom-wrap { margin-bottom: 12px; }
+.dns-pub-warn {
+  margin-bottom: 12px; padding: 9px 12px; border-radius: 10px;
+  background: var(--tint-apricot); color: var(--tint-apricot-ink);
+  font-size: 12.5px; line-height: 1.45;
+}
+.dns-prof-acts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.dns-saved { font-size: 12px; color: var(--ok-ink); word-break: break-all; }
+
+/* ---------- VPS Smart DNS kit builder ---------- */
+.vps-details { margin-top: 0; border-top: 1px solid var(--line); }
+.vps-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; margin-bottom: 14px; }
+.vps-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.vps-field input {
+  border: 0; background: var(--soft); border-radius: 12px; padding: 9px 12px; min-width: 0;
+  font-family: var(--mono); font-size: 13px;
+}
+.vps-ip-chip {
+  border: 0; border-radius: 999px; padding: 4px 10px; cursor: pointer;
+  background: var(--tint-sky); color: var(--tint-sky-ink);
+  font-size: 12px; font-weight: 600; line-height: 1.3;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-ink) 26%, transparent) inset;
+  transition: filter .15s;
+}
+.vps-ip-chip:hover { filter: brightness(0.97); }
+.vps-client-hint { font-size: 12px; line-height: 1.4; color: var(--muted); }
+.vps-grp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.vps-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
+.vps-grp {
+  display: flex; align-items: center; gap: 9px; padding: 9px 12px; border: 0; border-radius: 12px;
+  background: var(--cell-2); color: var(--text); text-align: left; cursor: pointer;
+  box-shadow: 0 0 0 1px var(--line) inset; transition: background .15s, box-shadow .15s; min-width: 0;
+}
+.vps-grp:hover { background: var(--soft); }
+.vps-grp.on { background: var(--tint-sky); color: var(--tint-sky-ink); box-shadow: 0 0 0 1.5px var(--primary-ink) inset; }
+.vps-grp.on .mode-dot { background: var(--primary-ink); }
+.vps-grp-nm { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vps-grp-cnt { font-size: 11.5px; color: var(--muted); flex: none; }
+.vps-grp.on .vps-grp-cnt { color: var(--tint-sky-ink); }
+.vps-sec-note {
+  margin-top: 12px; padding: 9px 12px; border-radius: 10px;
+  background: var(--tint-apricot); color: var(--tint-apricot-ink);
+  font-size: 12.5px; line-height: 1.45;
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
