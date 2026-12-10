@@ -11,6 +11,22 @@ const RULE_IDS = [1, 2, 3, 4];
 let cache = { at: 0, state: null };
 let applied = null;
 let inflight = null;
+let fastPollTimer = null;
+
+function scheduleFastPoll(active) {
+  if (fastPollTimer) {
+    clearTimeout(fastPollTimer);
+    fastPollTimer = null;
+  }
+  if (!active || typeof chrome === "undefined" || !chrome.runtime?.id) return;
+  fastPollTimer = setTimeout(() => {
+    fastPollTimer = null;
+    if (typeof chrome === "undefined" || !chrome.declarativeNetRequest) return;
+    cache.at = 0;
+    state().catch(() => {});
+  }, 2000);
+  if (typeof fastPollTimer?.unref === "function") fastPollTimer.unref();
+}
 
 async function hasActiveBlockRules() {
   try {
@@ -140,6 +156,7 @@ async function apply(s) {
   await chrome.action.setBadgeText({ text: badge[0] }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ color: badge[1] }).catch(() => {});
   await chrome.action.setIcon({ path: s.ok ? { 16: "icons/icon16.png", 32: "icons/icon32.png" } : { 16: "icons/off16.png", 32: "icons/off32.png" } }).catch(() => {});
+  scheduleFastPoll(pause);
   return rulesError;
 }
 

@@ -1793,3 +1793,43 @@ func TestProbeStuckAndTransientOfflineRespectBlockWhenOfflineFalse(t *testing.T)
 		t.Fatal("foreign IP after probeStuck recovery must still freeze app")
 	}
 }
+
+func TestNetChangedToOfflineUnfreezesWhenBlockWhenOfflineFalse(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.FreezeOnNetworkChange = true
+	c.BlockWhenOffline = false
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+	h.probe("64.49.12.139", "US")
+	h.want(OK)
+
+	// Toggle network off: FreezeOnNetworkChange pauses briefly (NetChanged),
+	// then probe reports Offline. With BlockWhenOffline=false, apps must unfreeze!
+	h.fp = "en0=10.0.0.2"
+	h.step(time.Second)
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected FreezeOnNetworkChange to pause app during network switch")
+	}
+	h.offline()
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("expected app to unfreeze on NetChanged -> Offline when BlockWhenOffline=false")
+	}
+
+	// Contrast: if a foreign IP was already seen (IPNotAllowed), going Offline must keep it frozen.
+	h.probe("183.13.0.61", "CN")
+	h.want(Suspect)
+	h.offline()
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected app frozen for IPNotAllowed to stay frozen when network goes offline")
+	}
+
+	// Pause must resume all frozen apps immediately.
+	h.g.Pause(h.now, 15*time.Minute)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("expected Pause to immediately resume frozen app")
+	}
+}

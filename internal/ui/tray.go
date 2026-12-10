@@ -58,12 +58,21 @@ type Tray struct {
 	installing                              bool
 	done, total                             int64
 	quitNow                                 chan struct{}
+	quitOnce                                sync.Once
+}
+
+func (t *Tray) runOnQuit() {
+	t.quitOnce.Do(func() {
+		if t.OnQuit != nil {
+			t.OnQuit()
+		}
+	})
 }
 
 // Run blocks on the main thread until Quit.
 func (t *Tray) Run() {
 	t.quitNow = make(chan struct{})
-	systray.Run(t.onReady, func() {})
+	systray.Run(t.onReady, t.runOnQuit)
 }
 
 func (t *Tray) onReady() {
@@ -280,9 +289,7 @@ func (t *Tray) loop() {
 		case <-t.mStudio.ClickedCh:
 			_ = app.OpenURL(app.StudioURL)
 		case <-t.mQuit.ClickedCh:
-			if t.OnQuit != nil {
-				t.OnQuit()
-			}
+			t.runOnQuit()
 			systray.Quit()
 			return
 		}
@@ -390,9 +397,7 @@ func (t *Tray) installUpdate() bool {
 		return false
 	}
 	app.Logf("установлена версия %s, перезапуск", rel.Version())
-	if t.OnQuit != nil {
-		t.OnQuit() // un-freeze apps before handing over
-	}
+	t.runOnQuit() // un-freeze apps before handing over
 	_ = restart()
 	systray.Quit()
 	return true

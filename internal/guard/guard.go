@@ -765,6 +765,10 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 			switch {
 			case g.cfg.BlockWhenOffline && (gr.status == OK || gr.status == Starting):
 				g.toSuspect(now, gr, Offline)
+			case !g.cfg.BlockWhenOffline && gr.status == Suspect && gr.reason == NetChanged:
+				gr.status, gr.reason = OK, NoReason
+				g.resume(gr)
+				gr.closing = map[int]time.Time{}
 			case gr.status == Suspect:
 				gr.reason = Offline
 			case !g.cfg.BlockWhenOffline && gr.status == Starting:
@@ -1280,6 +1284,24 @@ func (g *Guard) resumeAll() {
 	for _, gr := range g.groups {
 		g.resume(gr)
 	}
+	// Also scan live processes so any child process that was stopped by SATOR Gate
+	// since the last Step() tick is guaranteed to receive SIGCONT on Pause or Shutdown.
+	if g.d.Procs == nil {
+		return
+	}
+	all, err := g.d.Procs.List()
+	if err != nil {
+		return
+	}
+	for _, p := range all {
+		if p.Stopped && g.ownsStop(p) {
+			if g.d.Procs.Resume(p) == nil {
+				delete(g.ownedStops, p.PID)
+			} else {
+				g.pendingResume[p.PID] = p
+			}
+		}
+	}
 }
 
 // anyAlarm: apps are frozen because something is wrong (not the short freeze at start).
@@ -1735,9 +1757,9 @@ func (g *Guard) Pause(now time.Time, d time.Duration) {
 	}
 	for _, gr := range g.groups {
 		gr.status, gr.reason = OK, NoReason
-		g.resume(gr)
 		gr.closing = map[int]time.Time{}
 	}
+	g.resumeAll()
 	g.emit(now, Event{Kind: EvPaused, Dur: d})
 }
 

@@ -190,3 +190,33 @@ func TestGeoCountryParallelFastWinner(t *testing.T) {
 		t.Fatalf("expected parallel geo lookup to finish quickly, took %v", elapsed)
 	}
 }
+
+func TestPublicIPQuorumGraceDoesNotWaitForDeadStraggler(t *testing.T) {
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("64.49.12.139\n"))
+	}))
+	defer fast.Close()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(6 * time.Second):
+			_, _ = w.Write([]byte("64.49.12.139\n"))
+		}
+	}))
+	defer slow.Close()
+
+	prev := systemProxy
+	systemProxy = func() *url.URL { return nil }
+	defer func() { systemProxy = prev }()
+
+	start := time.Now()
+	res, err := PublicIP(context.Background(), []string{fast.URL, fast.URL, slow.URL}, 6*time.Second, false, 2)
+	elapsed := time.Since(start)
+	if err != nil || res.IP != "64.49.12.139" || res.Votes != 2 {
+		t.Fatalf("expected 64.49.12.139 with 2 votes, got %+v err=%v", res, err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected PublicIP to finish after quorum grace (~1.5s), took %v", elapsed)
+	}
+}

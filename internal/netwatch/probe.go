@@ -70,20 +70,24 @@ func (r IPResult) Confirmed(need int) bool { return r.Votes >= need && len(r.Oth
 
 var systemProxy = SystemProxy
 
-// PublicIP asks all services concurrently through the active system proxy (if any)
-// and waits for every answer within timeout so a slower disagreeing service is never
-// dropped from Others. v6 selects IPv6; with no IPv6 connectivity it returns ErrOffline quickly.
-func PublicIP(ctx context.Context, services []string, timeout time.Duration, v6 bool, _ int) (IPResult, error) {
-	return publicIPWithProxy(ctx, services, timeout, v6, systemProxy())
+// PublicIP asks all services concurrently through the active system proxy (if any).
+// Once need services unanimously agree, it waits a short grace window (1.5s) for
+// remaining services so a slower disagreeing service is still caught in Others,
+// without stalling recovery for the full 10s timeout because of one dead endpoint.
+// v6 selects IPv6; with no IPv6 connectivity it returns ErrOffline quickly.
+func PublicIP(ctx context.Context, services []string, timeout time.Duration, v6 bool, need int) (IPResult, error) {
+	return publicIPWithProxy(ctx, services, timeout, v6, need, systemProxy())
 }
 
 // PublicIPDirect measures the public IP strictly bypassing any system HTTP/SOCKS proxy.
 // Used in split_mode so DirectIP reflects the user's direct egress rather than a local proxy.
-func PublicIPDirect(ctx context.Context, services []string, timeout time.Duration, v6 bool, _ int) (IPResult, error) {
-	return publicIPWithProxy(ctx, services, timeout, v6, nil)
+func PublicIPDirect(ctx context.Context, services []string, timeout time.Duration, v6 bool, need int) (IPResult, error) {
+	return publicIPWithProxy(ctx, services, timeout, v6, need, nil)
 }
 
-func publicIPWithProxy(ctx context.Context, services []string, timeout time.Duration, v6 bool, proxy *url.URL) (IPResult, error) {
+const quorumGrace = 1500 * time.Millisecond
+
+func publicIPWithProxy(ctx context.Context, services []string, timeout time.Duration, v6 bool, need int, proxy *url.URL) (IPResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	network := "tcp4"
@@ -108,10 +112,29 @@ func publicIPWithProxy(ctx context.Context, services []string, timeout time.Dura
 	go func() { wg.Wait(); close(answers) }()
 
 	votes := map[string]int{}
-	for ip := range answers {
-		votes[ip]++
+	var graceCh <-chan time.Time
+	var graceTimer *time.Timer
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+	for {
+		select {
+		case ip, ok := <-answers:
+			if !ok {
+				return tally(votes)
+			}
+			votes[ip]++
+			if graceTimer == nil && need > 0 && votes[ip] >= need {
+				graceTimer = time.NewTimer(quorumGrace)
+				graceCh = graceTimer.C
+			}
+		case <-graceCh:
+			cancel()
+			return tally(votes)
+		}
 	}
-	return tally(votes)
 }
 
 func tally(votes map[string]int) (IPResult, error) {
