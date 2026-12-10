@@ -15,7 +15,7 @@
    - **Расширение Chrome (`1.2.0`):** `sator-gate-extension.zip` (распакуйте и загрузите через `chrome://extensions` в режиме разработчика).
 2. Включите ваш VPN и запустите SATOR Gate. При первом запуске мини-окно в строке меню поможет подтвердить адрес VPN (или разрешить всю страну целиком) и выбрать запущенные ИИ-приложения.
 
-## Возможности (`v0.3.1`)
+## Возможности (`v0.3.2`)
 
 1. **Обычный VPN, раздельный туннель и Smart DNS (`split_mode`):**
    - В обычном режиме проверяются внешний IPv4, IPv6, утечки DNS и маршруты к ИИ.
@@ -70,8 +70,8 @@
 go vet ./...
 go test -race -count=1 ./...
 node --test scripts/test-extension.mjs scripts/test-panel.mjs
-VERSION=0.3.1 bash scripts/build-mac.sh
-VERSION=0.3.1 bash scripts/build-windows.sh
+VERSION=0.3.2 bash scripts/build-mac.sh
+VERSION=0.3.2 bash scripts/build-windows.sh
 bash scripts/build-extension.sh
 ```
 

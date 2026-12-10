@@ -670,7 +670,7 @@ func (g *Guard) Step(now time.Time) {
 	if g.probing && now.Sub(g.probeStarted) > probeStuck {
 		g.clearMeasurements()
 		g.invalidateProbe(now)
-		if !g.paused(now) {
+		if !g.paused(now) && g.cfg.BlockWhenOffline {
 			for _, gr := range g.groups {
 				if gr.status == OK {
 					g.toSuspect(now, gr, Unconfirmed)
@@ -743,7 +743,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		// Anti-flap on unchanged tunnel: when all groups are already OK and the
 		// network fingerprint has not changed, tolerate one transient timeout and
 		// schedule an immediate 2s retry before freezing apps.
-		if g.allOK() && !g.paused(now) && g.cfg.BlockWhenOffline && g.transientMisses == 0 {
+		if g.allOK() && !g.paused(now) && g.transientMisses == 0 {
 			g.transientMisses++
 			g.nextCheck = now.Add(2 * time.Second)
 			return

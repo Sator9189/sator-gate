@@ -160,3 +160,33 @@ func TestNormMAC(t *testing.T) {
 func TestNetworkIDLive(t *testing.T) {
 	t.Logf("network id: %q, dns resolver: %q", NetworkID(), DNSResolver(context.Background()))
 }
+
+func TestGeoCountryParallelFastWinner(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+			_, _ = w.Write([]byte("DE"))
+		}
+	}))
+	defer slow.Close()
+
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ip":"64.49.12.139","country":"US"}`))
+	}))
+	defer fast.Close()
+
+	prev := geoServices
+	geoServices = []string{slow.URL + "/%s", slow.URL + "/%s", fast.URL + "/%s"}
+	defer func() { geoServices = prev }()
+
+	start := time.Now()
+	got := NewGeo().Country(context.Background(), "64.49.12.139", 4*time.Second)
+	elapsed := time.Since(start)
+	if got != "US" {
+		t.Fatalf("expected US from fast geo provider, got %q", got)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected parallel geo lookup to finish quickly, took %v", elapsed)
+	}
+}

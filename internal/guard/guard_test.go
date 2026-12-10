@@ -1762,3 +1762,34 @@ func TestPerAppRulesDistinctAllowedExitsDoNotPauseEachOther(t *testing.T) {
 		t.Fatalf("expected sole Antigravity with DE country rule to run even when disabled Claude goes direct RU, got status=%v reason=%v", sSoleCC.Status, sSoleCC.Reason)
 	}
 }
+
+func TestProbeStuckAndTransientOfflineRespectBlockWhenOfflineFalse(t *testing.T) {
+	h := newHarness(t, "64.49.12.139")
+	c := h.g.cfg.Clone()
+	c.BlockWhenOffline = false
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+	h.probe("64.49.12.139", "US")
+	h.want(OK)
+
+	// Single transient offline timeout on an unchanged tunnel must not wipe IP or freeze apps.
+	h.offline()
+	h.want(OK)
+	if s := h.g.Snapshot(h.now); s.Offline || s.IP != "64.49.12.139" || h.p.frozen[claude.PID] {
+		t.Fatalf("expected single transient offline miss to be tolerated, got offline=%v ip=%q frozen=%v", s.Offline, s.IP, h.p.frozen[claude.PID])
+	}
+
+	// If a periodic probe hangs past probeStuck (>30s) on an unchanged network while BlockWhenOffline=false,
+	// Guard resets the probe cleanly without freezing apps, then still blocks immediately if a foreign IP arrives.
+	h.step(3 * time.Second)
+	h.step(31 * time.Second)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("probeStuck froze app despite BlockWhenOffline=false on unchanged network")
+	}
+	h.probe("183.13.0.61", "CN")
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("foreign IP after probeStuck recovery must still freeze app")
+	}
+}

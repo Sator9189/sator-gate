@@ -144,32 +144,52 @@ func NewGeo() *Geo { return &Geo{cache: map[string]string{}} }
 var geoServices = []string{"https://ipinfo.io/%s/country", "https://ipapi.co/%s/country/", "https://api.country.is/%s"}
 
 func (g *Geo) Country(ctx context.Context, ip string, timeout time.Duration) string {
+	if ip == "" {
+		return ""
+	}
 	g.mu.Lock()
 	cc, ok := g.cache[ip]
 	g.mu.Unlock()
 	if ok {
 		return cc
 	}
+	geoTimeout := timeout
+	if geoTimeout <= 0 || geoTimeout > 5*time.Second {
+		geoTimeout = 5 * time.Second
+	}
 	// The IP is in the URL, so the lookup may go over any route.
-	c := client(SystemProxy(), timeout, "tcp")
+	// Query all geo services in parallel and take the first valid 2-letter code
+	// so one slow or rate-limited provider never stalls the probe for 30s.
+	qctx, cancel := context.WithTimeout(ctx, geoTimeout)
+	defer cancel()
+	c := client(SystemProxy(), geoTimeout, "tcp")
+	ch := make(chan string, len(geoServices))
 	for _, f := range geoServices {
-		ctx, cancel := context.WithTimeout(ctx, timeout)
-		t, err := getText(ctx, c, strings.Replace(f, "%s", ip, 1))
-		cancel()
-		if err != nil {
-			continue
-		}
-		if strings.HasPrefix(t, "{") { // country.is answers {"ip":"..","country":"NL"}
-			if i := strings.Index(t, `"country":"`); i >= 0 && len(t) >= i+13 {
-				t = t[i+11 : i+13]
+		go func(tpl string) {
+			t, err := getText(qctx, c, strings.Replace(tpl, "%s", ip, 1))
+			if err != nil {
+				ch <- ""
+				return
 			}
-		}
-		if len(t) == 2 && isLetters(t) {
-			cc = strings.ToUpper(t)
+			if strings.HasPrefix(t, "{") { // country.is answers {"ip":"..","country":"NL"}
+				if i := strings.Index(t, `"country":"`); i >= 0 && len(t) >= i+13 {
+					t = t[i+11 : i+13]
+				}
+			}
+			if len(t) == 2 && isLetters(t) {
+				ch <- strings.ToUpper(t)
+				return
+			}
+			ch <- ""
+		}(f)
+	}
+	for range geoServices {
+		if code := <-ch; code != "" {
+			cancel()
 			g.mu.Lock()
-			g.cache[ip] = cc
+			g.cache[ip] = code
 			g.mu.Unlock()
-			return cc
+			return code
 		}
 	}
 	return ""
