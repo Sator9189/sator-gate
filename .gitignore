@@ -5,3 +5,6 @@ build/
 na-proverku/
 PLAN.md
 .claude/
+.env*
+*.pem
+*.key
