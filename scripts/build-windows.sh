@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.3.4}"
+VERSION="${VERSION:-0.3.5}"
 VERSION="${VERSION#v}"
 mkdir -p dist
 go run ./tools/mkicons build/icons --sync-assets

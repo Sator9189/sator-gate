@@ -491,7 +491,12 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	}
 	var trusted []map[string]any
 	for _, n := range cfg.TrustedNetworks {
-		trusted = append(trusted, map[string]any{"name": n.Name, "id": n.ID, "current": n.ID == snap.NetID})
+		trusted = append(trusted, map[string]any{
+			"name":       n.Name,
+			"id":         n.ID,
+			"current":    n.ID == snap.NetID && snap.Network != "",
+			"suppressed": n.ID == snap.NetID && snap.Network == "",
+		})
 	}
 	update := ""
 	if s.UpdateAvailable != nil {
@@ -528,6 +533,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"dns": snap.DNS, "dnsCountry": countryOf(snap.DNSCountry), "dnsLeak": snap.DNSLeak,
 		"routes": snap.Routes, "intel": snap.Intel, "splitMode": cfg.SplitMode, "extActive": s.ExtActive(now),
 		"netId": snap.NetID, "network": snap.Network, "trusted": trusted,
+		"canTrust": snap.CanTrust, "trustBlock": snap.TrustBlock, "trustedSuppressed": snap.TrustedSuppressed,
 		"apps": apps, "allow": ruleOf(cfg.Allow),
 		"settings": map[string]any{
 			"grace": int(cfg.Grace.D().Seconds()), "close_timeout": int(cfg.CloseTimeout.D().Seconds()),
@@ -765,8 +771,17 @@ func (s *Server) apply(a action) error {
 			c.CustomApps = append(c.CustomApps, config.CustomApp{Name: name, Match: match})
 		})
 	case "trust_network":
-		if !g.TrustCurrentNetwork(now, a.Value) {
-			return errors.New(T("panel.err.trust"))
+		if a.App == "" || !g.TrustNetwork(now, a.App, a.Value) {
+			switch g.Snapshot(now).TrustBlock {
+			case "vpn_active":
+				return errors.New(T("panel.err.trust.vpn"))
+			case "geo_blocked":
+				return errors.New(T("panel.err.trust.geo"))
+			case "unverified_ip":
+				return errors.New(T("panel.err.trust.unverified"))
+			default:
+				return errors.New(T("panel.err.trust"))
+			}
 		}
 	case "untrust_network":
 		return g.Update(now, func(c *config.Config) {

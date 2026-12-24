@@ -17,14 +17,18 @@ var skipIface = map[string]*regexp.Regexp{
 	"linux":   regexp.MustCompile(`^(lo|docker|br-|veth|virbr|vmnet|vboxnet|lxc|lxd|cni|flannel|podman)`),
 }
 
+var tunnelIface = map[string]*regexp.Regexp{
+	"darwin":  regexp.MustCompile(`^(utun|tun|tap|ppp|ipsec|wg)`),
+	"windows": regexp.MustCompile(`(?i)(wintun|wireguard|tun|tap|ppp|sing|clash|mihomo|happ|amnezia|vpn|tailscale)`),
+	"linux":   regexp.MustCompile(`^(tun|tap|wg|ppp|ipsec|tailscale|utun)`),
+}
+
 type ifaceAddr struct{ name, ip string }
 
-// Fingerprint describes the local network: every real interface that is up, with its IPv4.
-// Turning a VPN on or off, or switching Wi-Fi, changes it.
-func Fingerprint() string {
+func liveIfaceAddrs() ([]ifaceAddr, error) {
 	ifs, err := net.Interfaces()
 	if err != nil {
-		return "error"
+		return nil, err
 	}
 	var addrs []ifaceAddr
 	for _, ifc := range ifs {
@@ -40,6 +44,71 @@ func Fingerprint() string {
 				addrs = append(addrs, ifaceAddr{ifc.Name, ipn.IP.String()})
 			}
 		}
+	}
+	return addrs, nil
+}
+
+// TunnelActive reports whether a local VPN tunnel interface with an active IPv4 or
+// global IPv6 address is up. Built-in macOS system utun interfaces carry only fe80::
+// link-local IPv6 and are ignored. Returns true on interface read error (fail-closed).
+func TunnelActive() bool {
+	addrs, err := liveIfaceAddrs()
+	if err != nil {
+		return true
+	}
+	return tunnelActiveIn(addrs, runtime.GOOS)
+}
+
+func tunnelActiveIn(addrs []ifaceAddr, goos string) bool {
+	re := tunnelIface[goos]
+	for _, a := range addrs {
+		ip := net.ParseIP(a.ip)
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			// 198.18.0.0/15 is used by Clash, Sing-box, Happ, Mihomo and Surge TUN adapters across OSes.
+			if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+				return true
+			}
+			if re != nil && re.MatchString(a.name) {
+				return true
+			}
+			continue
+		}
+		if ip.IsGlobalUnicast() && re != nil && re.MatchString(a.name) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasGlobalIPv6 reports whether any active non-loopback interface has a global IPv6 address.
+// Returns true on interface read error so IPv6 probe failures stay fail-closed.
+func HasGlobalIPv6() bool {
+	addrs, err := liveIfaceAddrs()
+	if err != nil {
+		return true
+	}
+	return hasGlobalIPv6In(addrs)
+}
+
+func hasGlobalIPv6In(addrs []ifaceAddr) bool {
+	for _, a := range addrs {
+		ip := net.ParseIP(a.ip)
+		if ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+// Fingerprint describes the local network: every real interface that is up, with its IPv4.
+// Turning a VPN on or off, or switching Wi-Fi, changes it.
+func Fingerprint() string {
+	addrs, err := liveIfaceAddrs()
+	if err != nil {
+		return "error"
 	}
 	fp := fingerprintOf(addrs, runtime.GOOS)
 	pinfo := SystemProxyInfo()

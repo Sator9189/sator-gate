@@ -263,3 +263,41 @@ func TestPublicIPQuorumGraceDoesNotWaitForDeadStraggler(t *testing.T) {
 		t.Fatalf("expected PublicIP to finish after quorum grace (~1.5s), took %v", elapsed)
 	}
 }
+
+func TestTunnelActiveInterfaces(t *testing.T) {
+	for _, c := range []struct {
+		os, name, ip string
+		want         bool
+	}{
+		{"darwin", "utun0", "fe80::1", false},
+		{"darwin", "utun8", "10.0.0.1", true},
+		{"darwin", "utun8", "2001:db8::1", true},
+		{"darwin", "en0", "192.168.1.2", false},
+		{"darwin", "en0", "2001:db8::1", false},
+		{"windows", "WireGuard", "10.1.1.1", true},
+		{"linux", "wg0", "10.1.1.1", true},
+		{"linux", "adapter", "198.19.0.5", true},
+	} {
+		if tunnelActiveIn([]ifaceAddr{{c.name, c.ip}}, c.os) != c.want {
+			t.Errorf("unexpected tunnel status for %v", c)
+		}
+	}
+}
+
+func TestHasGlobalIPv6(t *testing.T) {
+	for _, c := range []struct {
+		ip   string
+		want bool
+	}{
+		{"192.168.1.2", false},
+		{"::1", false},
+		{"fe80::1", false},
+		{"ff02::1", false},
+		{"2001:db8::1", true},
+		{"fd00::1", true},
+	} {
+		if got := hasGlobalIPv6In([]ifaceAddr{{"en0", c.ip}}); got != c.want {
+			t.Errorf("hasGlobalIPv6In(%q) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+}

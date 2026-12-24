@@ -92,6 +92,9 @@ type Snapshot struct {
 	ConfigReadOnly          bool
 	NetID                   string
 	Network                 string // name of the trusted network we're on, if any
+	TrustedSuppressed       string // saved trusted network name currently ignored (VPN active, geo-blocked, or unconfirmed exit)
+	CanTrust                bool   // true when the current physical router can safely be added to trusted_networks
+	TrustBlock              string // "", "no_router", "already_trusted", "vpn_active", "unverified_ip", "geo_blocked"
 	Offline                 bool
 	Checking                bool
 	AllowedNow              bool          // the shared rules allow the current network
@@ -123,8 +126,13 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		Config:         g.cfg.Clone(),
 		History:        append([]Event(nil), g.history...),
 	}
-	if n, ok := g.cfg.Trusted(g.netID); ok {
-		s.Network = n.Name
+	s.CanTrust, s.TrustBlock, s.TrustedSuppressed = g.trustStatus()
+	if n, ok := g.cfg.Trusted(g.netID); ok && s.TrustBlock == "already_trusted" {
+		if n.Name != "" {
+			s.Network = n.Name
+		} else {
+			s.Network = n.ID
+		}
 	}
 	s.DNSLeak = !g.cfg.SplitMode && g.cfg.DNSCheck != "off" && s.Network == "" && g.dnsLeak(g.cfg.Allow)
 	if g.paused(now) {
@@ -144,6 +152,7 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 			break
 		}
 	}
+	s.Frozen = len(s.FrozenPIDs)
 	first := true
 	for _, gr := range g.groups {
 		gs := GroupState{Key: gr.key, Apps: gr.names(), Status: gr.status, Reason: gr.reason, DirectOnly: gr.directOnly, Frozen: len(gr.frozen), EnforceErr: gr.enforceErr}
@@ -172,7 +181,7 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		}
 		gs.Running = procs.AppNames(gr.running)
 		s.Running = append(s.Running, gr.running...)
-		s.Frozen += len(gr.frozen)
+
 		hasEgress := g.ip != "" || g.hasLiveCountryOnlyRoute()
 		if gr.key == "" {
 			why := g.verdict(gr)
@@ -187,6 +196,11 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 			first = false
 		}
 		s.Groups = append(s.Groups, gs)
+	}
+	for _, p := range g.pendingResume {
+		if p.AppID != "" {
+			s.FrozenApps[p.AppID] = true
+		}
 	}
 	if len(g.groups) > 1 && len(g.groups[0].tgts) == 0 {
 		s.AllowedNow = (g.ip != "" || g.hasLiveCountryOnlyRoute()) && !g.offline && s.Status == OK
@@ -218,6 +232,6 @@ func (s Snapshot) key() string {
 		s.Config.Sound, s.Config.TelegramActions, s.Config.MenuBar,
 		s.Proxy, s.PAC,
 		s.DirectIP, s.DirectIPChanged, s.PrevDirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
-	fmt.Fprintf(&b, "|%s|%t", s.Config.DirectCheck, s.DirectWarning)
+	fmt.Fprintf(&b, "|%s|%t|%t|%s|%s", s.Config.DirectCheck, s.DirectWarning, s.CanTrust, s.TrustBlock, s.TrustedSuppressed)
 	return b.String()
 }

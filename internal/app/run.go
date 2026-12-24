@@ -40,8 +40,10 @@ type Runner struct {
 }
 
 var (
-	newProcs         = procs.New
-	currentProxyInfo = netwatch.SystemProxyInfo
+	newProcs            = procs.New
+	currentProxyInfo    = netwatch.SystemProxyInfo
+	currentTunnelActive = netwatch.TunnelActive
+	currentGlobalIPv6   = netwatch.HasGlobalIPv6
 )
 
 func NewRunner(ctx context.Context, cfg *config.Config, readOnlyConfig ...bool) *Runner {
@@ -123,7 +125,7 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 	go func() {
 		defer cancel()
 		pinfo := currentProxyInfo()
-		res := guard.ProbeResult{Gen: gen, PAC: pinfo.PAC}
+		res := guard.ProbeResult{Gen: gen, PAC: pinfo.PAC, Tunnel: currentTunnelActive()}
 		if pinfo.URL != nil {
 			res.Proxy = pinfo.URL.String()
 		}
@@ -309,7 +311,7 @@ func assembleProbeResult(
 		res.IP6 = v6.IP
 		res.IP6Others = v6.Others
 		res.Country6 = countryOf(v6.IP)
-	} else if c.CheckIPv6 && !c.SplitMode {
+	} else if c.CheckIPv6 && !c.SplitMode && (res.Proxy != "" || currentGlobalIPv6()) {
 		res.IP6Failed = true
 	}
 	if len(routeChecks) > 0 {

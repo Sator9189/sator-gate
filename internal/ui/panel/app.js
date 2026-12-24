@@ -96,7 +96,11 @@ const L = {
     lead_overview: "Что сейчас с сетью, качеством IP и защищёнными приложениями",
     lead_apps: "SATOR Gate ставит выбранные программы на паузу, когда сеть или маршрут ИИ не те. У каждой могут быть свои правила.",
     lead_allow: "Где приложениям можно работать. Подходит хоть что-то одно, значит можно.",
-    lead_networks: "В доверенных сетях (дом, офис) приложения работают без проверки IP. Сеть узнаётся по её роутеру.",
+    lead_networks: "Доверие сохраняется для физического роутера. Пока оно действует, приложения могут работать без VPN. SATOR Gate пропускает проверку списков IP и стран, маршрутов ИИ, DNS и риска IP.",
+    trust_vpn_active: "Доверие недоступно при VPN, системном прокси или раздельной маршрутизации.",
+    trust_geo_blocked: "Для этой страны доверие к роутеру отключено.",
+    trust_unverified_ip: "Дождитесь подтверждения внешнего IP и страны.",
+    trust_ignored: "Сохранённое доверие временно не действует. Применяются обычные правила.",
     lead_stats: "Что происходило у ворот: паузы, закрытия, возвраты VPN за 14 дней.",
     lead_history: "Что происходило у ворот: паузы, закрытия, возвраты VPN за 14 дней.",
     lead_settings: "Изменения сохраняются сразу",
@@ -114,7 +118,7 @@ const L = {
     h_ok: "Защита включена", h_frozen: "Приложения на паузе", h_blocked: "Приложения закрыты", h_starting: "Проверяю IP…", close_in: "закрою через",
     no_apps: "Защищаемые приложения не запущены", dns_unknown: "нет данных",
     trusted_net: "Доверенная сеть", usual_net: "Обычная сеть", unknown_net: "Роутер не виден",
-    trust: "Доверять этой сети", cp_trust: "Доверять сети", trusted_toast: "Сеть добавлена в доверенные", allow_ip: "Разрешить этот IP", allow_country: "Разрешить страну", check: "Проверить",
+    trust: "Доверять этой сети", trusted_toast: "Сеть добавлена в доверенные", allow_ip: "Разрешить этот IP", allow_country: "Разрешить страну", check: "Проверить",
     pause: "Пауза", pause15: "15 минут", pause60: "1 час", pauseF: "До перезапуска", unpause: "Снять паузу",
     others: "Другие сервисы видят", running: "запущено", not_running: "не запущено", frozen: "пауза", blocked: "закрыто", app_err: "ошибка паузы", ok: "работает",
     own_rules: "Свои правила", shared_rules: "Общие правила", make_own_rules: "Свои правила…",
@@ -279,7 +283,11 @@ const L = {
     lead_overview: "Your network, IP reputation and protected apps right now",
     lead_apps: "SATOR Gate pauses chosen apps when the network or AI route isn't right. Each one can have its own rules.",
     lead_allow: "Where apps may run. Matching any one entry is enough.",
-    lead_networks: "On trusted networks (home, office) apps run without the IP check. A network is recognised by its router.",
+    lead_networks: "Trust applies to the physical router. While active, apps can run without a VPN. SATOR Gate skips IP and country allow lists, AI route, DNS and IP risk checks.",
+    trust_vpn_active: "Trust is unavailable with a VPN, system proxy or split routing.",
+    trust_geo_blocked: "Router trust is disabled for this country.",
+    trust_unverified_ip: "Wait for the public IP and country to be confirmed.",
+    trust_ignored: "Saved trust is temporarily inactive. Normal rules apply.",
     lead_stats: "What happened at the gate: pauses, closures, VPN returns over 14 days.",
     lead_history: "What happened at the gate: pauses, closures, VPN returns over 14 days.",
     lead_settings: "Changes are saved right away",
@@ -297,7 +305,7 @@ const L = {
     h_ok: "Protection is on", h_frozen: "Apps are paused", h_blocked: "Apps are closed", h_starting: "Checking IP…", close_in: "closing in",
     no_apps: "No protected apps are running", dns_unknown: "unknown",
     trusted_net: "Trusted network", usual_net: "Regular network", unknown_net: "Router not visible",
-    trust: "Trust this network", cp_trust: "Trust network", trusted_toast: "Network added to trusted", allow_ip: "Allow this IP", allow_country: "Allow country", check: "Check",
+    trust: "Trust this network", trusted_toast: "Network added to trusted", allow_ip: "Allow this IP", allow_country: "Allow country", check: "Check",
     pause: "Pause", pause15: "15 minutes", pause60: "1 hour", pauseF: "Until restart", unpause: "Resume",
     others: "Other services see", running: "running", not_running: "not running", frozen: "paused", blocked: "closed", app_err: "pause error", ok: "running",
     own_rules: "Own rules", shared_rules: "Shared rules", make_own_rules: "Own rules…",
@@ -766,7 +774,7 @@ function overview() {
   const cp = (c, k, v, sub = "", rawSub = false) => `<div class="cp ${c}"><span class="k">${k}</span><div class="v selectable">${v}</div>${sub ? (rawSub ? sub : `<div class="s">${sub}</div>`) : ""}</div>`;
   const cps = [];
   cps.push(S.network ? cp("ok", t("cp_net"), esc(S.network), t("trusted_net"))
-    : cp("", t("cp_net"), S.netId ? t("usual_net") : t("unknown_net"), S.netId ? `<button class="cp-act" data-op="trust_network">${t("cp_trust")}</button>` : "", true));
+    : cp("", t("cp_net"), S.netId ? t("usual_net") : t("unknown_net"), S.netId ? `<button class="cp-act" data-go="networks">${t("networks")}</button>` : "", true));
   const exitCls = S.offline ? "blocked" : (S.ip || countryOnlyExit) ? (S.allowedNow ? "ok" : (S.reason === "unconfirmed" ? "frozen" : "blocked")) : "frozen";
   cps.push(cp(exitCls, t("exit_t"), ipV, S.country ? `${esc(S.country.code)} · ${S.allowedNow ? t("allowed_now") : t("not_allowed_now")}` : ""));
   cps.push(S.dns ? cp(S.dnsLeak ? "frozen" : "ok", "DNS", esc(maskIP(S.dns)), S.dnsLeak ? t("dns_leak") : S.dnsCountry ? esc(S.dnsCountry.code) : t("dns_nocc")) : cp("off", "DNS", t("dns_unknown")));
@@ -1072,10 +1080,13 @@ function allow() {
 
 function networks() {
   const list = (S.trusted || []).map((n) => `<div class="item"><div class="avatar">${svg("networks")}</div>
-    <div><div class="name">${esc(n.name)} ${n.current ? `<span class="badge ok">${t("here")}</span>` : ""}</div><div class="meta selectable">${t("router")} ${esc(n.id)}</div></div>
+    <div><div class="name">${esc(n.name)} ${n.current ? `<span class="badge ok">${t("here")}</span>` : n.suppressed ? `<span class="badge frozen">${t("here")}</span>` : ""}</div><div class="meta selectable">${t("router")} ${esc(n.id)}</div></div>
     <div class="end"><button class="btn small" data-rename="${esc(n.id)}" data-name="${esc(n.name)}">${t("rename")}</button><button class="btn small danger" data-op="untrust_network" data-value="${esc(n.id)}">${t("remove")}</button></div></div>`).join("");
+  const form = S.canTrust
+    ? `<div class="add"><input id="netName" placeholder="${t("net_name")}"><button class="btn primary" id="trustBtn" data-router="${esc(S.netId)}">${t("trust")}</button></div>`
+    : `<div class="note">${S.trustedSuppressed ? t("trust_ignored") + " " : ""}${t("trust_" + S.trustBlock)}</div>`;
   const cur = S.network ? "" : `<h2>${t("current_net")}</h2><div class="card pad">${S.netId
-    ? `<div class="meta selectable">${t("router")} ${esc(S.netId)}</div><div class="add"><input id="netName" placeholder="${t("net_name")}"><button class="btn primary" id="trustBtn">${t("trust")}</button></div>`
+    ? `<div class="meta selectable">${t("router")} ${esc(S.netId)}</div>${form}`
     : `<div class="empty">${t("unknown_net")}</div>`}</div>`;
   return `${cur}<h2>${t("trusted_list")}</h2><div class="card list">${list || `<div class="item"><div class="empty">${t("no_trusted")}</div></div>`}</div>`;
 }
@@ -1980,7 +1991,7 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (el.id === "trustBtn") {
-    if (await api("trust_network", { value: document.getElementById("netName").value })) toast(t("trusted_toast"));
+    if (await api("trust_network", { app: el.dataset.router, value: document.getElementById("netName").value })) toast(t("trusted_toast"));
     return;
   }
   if (el.id === "tgSave") {
@@ -2017,7 +2028,6 @@ document.addEventListener("click", async (e) => {
   if (d.op === "remove_rule" && openRule === d.app) openRule = null;
   if (d.op === "check_now") triggerCheckAnim();
   const ok = await api(d.op, { app: d.app || "", value: d.value || "" });
-  if (ok && d.op === "trust_network") toast(t("trusted_toast"));
   if (ok && d.op === "restore_last_good") toast(t("cfg_restored"));
   if (ok && d.op === "remove_custom" && procsOpen) await loadProcs();
 });

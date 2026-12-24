@@ -559,8 +559,8 @@ func TestPerAppRules(t *testing.T) {
 func TestTrustedNetwork(t *testing.T) {
 	h := newHarness(t, "64.137.54.87")
 	h.step(0)
-	// At home, no VPN: Russian IP, but the router is trusted.
-	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2, NetID: "aa:bb:cc:dd:ee:ff"})
+	// At home, no VPN: Dutch IP, but the router is trusted.
+	h.probeFull(ProbeResult{IP: "203.0.113.1", Country: "NL", Votes: 2, NetID: "aa:bb:cc:dd:ee:ff"})
 	h.want(Suspect)
 	if !h.g.TrustCurrentNetwork(h.now, "Дом") {
 		t.Fatal("TrustCurrentNetwork")
@@ -569,9 +569,9 @@ func TestTrustedNetwork(t *testing.T) {
 	if h.saved.TrustedNetworks[0].Name != "Дом" || h.g.Snapshot(h.now).Network != "Дом" {
 		t.Fatal("not saved")
 	}
-	// Leaving home: another router, same Russian IP - protection is back.
+	// Leaving home: another router with the same Dutch IP restores protection.
 	h.step(time.Second)
-	h.probeFull(ProbeResult{IP: "95.24.1.1", Country: "RU", Votes: 2, NetID: "11:22:33:44:55:66"})
+	h.probeFull(ProbeResult{IP: "203.0.113.1", Country: "NL", Votes: 2, NetID: "11:22:33:44:55:66"})
 	h.want(Suspect)
 }
 
@@ -2392,4 +2392,168 @@ func TestKnownDirectLeakStaysFrozenAcrossDirectTimeouts(t *testing.T) {
 	if h.p.frozen[claude.PID] {
 		t.Fatal("network change must clear previous network's latched direct leak")
 	}
+}
+
+func TestTrustRequiresConfirmedPhysicalExit(t *testing.T) {
+	good := ProbeResult{IP: "203.0.113.7", Country: "NL", Votes: 2, NetID: "router"}
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*ProbeResult)
+	}{
+		{"tunnel", "vpn_active", func(r *ProbeResult) { r.Tunnel = true }},
+		{"proxy", "vpn_active", func(r *ProbeResult) { r.Proxy = "http://localhost" }},
+		{"pac", "vpn_active", func(r *ProbeResult) { r.PAC = "wpad" }},
+		{"country", "geo_blocked", func(r *ProbeResult) { r.Country = "CN" }},
+		{"ipv6", "geo_blocked", func(r *ProbeResult) { r.IP6 = "2001:db8::1"; r.Country6 = "RU" }},
+		{"route", "geo_blocked", func(r *ProbeResult) {
+			r.Routes = []RouteResult{{Service: "Claude", IP: "183.12.106.139", Country: "CN"}}
+		}},
+		{"unknown", "unverified_ip", func(r *ProbeResult) { r.Country = "" }},
+		{"disagreement", "unverified_ip", func(r *ProbeResult) { r.Others = []string{"203.0.113.8"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "192.0.2.1")
+			h.step(0)
+			bad := good
+			tc.change(&bad)
+			h.probeFull(bad)
+			if h.g.TrustCurrentNetwork(h.now, "home") {
+				t.Fatal("unsafe trust saved")
+			}
+			h.probeFull(good)
+			if h.g.TrustNetwork(h.now, "old-router", "home") || !h.g.TrustNetwork(h.now, good.NetID, "home") {
+				t.Fatal("router identity")
+			}
+			h.want(OK)
+			h.probeFull(bad)
+			s := h.g.Snapshot(h.now)
+			if s.TrustBlock != tc.reason || s.Network != "" || s.CanTrust || s.TrustedSuppressed != "home" {
+				t.Fatalf("bad trust status: %q %q", s.Network, s.TrustBlock)
+			}
+			h.want(Suspect)
+			h.probeFull(good)
+			h.want(OK)
+		})
+	}
+}
+
+func TestOrphanDuringFreeze(t *testing.T) {
+	for _, action := range []string{"ok", "pause", "shutdown", "removed", "reused", "retry", "blocked", "blocked_reused"} {
+		t.Run(action, func(t *testing.T) {
+			h := newHarness(t, "192.0.2.1")
+			const pid = 321
+			h.p.procs = append(h.p.procs, procs.Proc{PID: pid, PPID: claude.PID, Start: 42, Name: "git", StopKnown: true})
+			h.step(0)
+			h.probe("203.0.113.7", "CN")
+			h.p.remove(claude.PID)
+			child := &h.p.procs[len(h.p.procs)-1]
+			child.PPID = 1
+			h.step(time.Second)
+			if s := h.g.Snapshot(h.now); s.Frozen != 1 || len(s.FrozenPIDs) != 1 || !child.Stopped {
+				t.Fatal("lost orphan")
+			}
+			h.events = nil
+			before := h.p.resumes[pid]
+			switch action {
+			case "pause":
+				h.g.Pause(h.now, time.Minute)
+			case "shutdown":
+				h.g.Shutdown()
+			case "removed":
+				if err := h.g.ToggleApp(h.now, "claude"); err != nil {
+					t.Fatal(err)
+				}
+			case "blocked":
+				h.g.cfg.NeverClose = false
+				h.step(h.g.cfg.Grace.D() + time.Second)
+				if !h.p.closed[pid] {
+					t.Fatal("orphan not closed")
+				}
+				// Orphan ignores SIGTERM and stays alive past close_timeout -> must be killed.
+				h.step(h.g.cfg.CloseTimeout.D() + time.Second)
+				if !h.p.killed[pid] {
+					t.Fatal("surviving orphan not killed after close_timeout")
+				}
+				return
+			case "blocked_reused":
+				h.g.cfg.NeverClose = false
+				h.step(h.g.cfg.Grace.D() + time.Second)
+				if !h.p.closed[pid] {
+					t.Fatal("orphan not closed")
+				}
+				// PID gets reused by another process before close_timeout -> must not kill it.
+				child.Start++
+				h.step(h.g.cfg.CloseTimeout.D() + time.Second)
+				if h.p.killed[pid] {
+					t.Fatal("reused PID was killed after close_timeout")
+				}
+				return
+			case "reused":
+				child.Start++
+				h.step(time.Second)
+				h.probe("192.0.2.1", "US")
+				if h.p.resumes[pid] != before || h.g.Snapshot(h.now).Frozen != 0 {
+					t.Fatal("reused PID")
+				}
+				return
+			case "retry":
+				h.p.resumeErr = errors.New("temporary")
+				h.probe("192.0.2.1", "US")
+				if h.had(EvResumed) || h.g.Snapshot(h.now).Frozen != 1 {
+					t.Fatal("reported success before resume")
+				}
+				h.p.resumeErr = nil
+				h.step(time.Second)
+			default:
+				h.probe("192.0.2.1", "US")
+			}
+			if child.Stopped || h.p.resumes[pid] != before+1 || h.g.Snapshot(h.now).Frozen != 0 {
+				t.Fatal("orphan not released exactly once")
+			}
+		})
+	}
+}
+
+func TestUntrackedOwnedStopRecovery(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		h := newHarness(t, "192.0.2.1")
+		h.step(0)
+		h.probe("192.0.2.1", "US")
+		h.p.procs = append(h.p.procs, procs.Proc{PID: 321, Start: 42, PPID: 1, Name: "git", StopKnown: true, Stopped: true})
+		h.g.ownedStops[321] = 42
+		h.p.resumeErr = errors.New("retry")
+		h.step(time.Second)
+		if s := h.g.Snapshot(h.now); s.Frozen != 1 || s.EnforceErr == "" || len(h.g.pendingResume) != 1 {
+			t.Fatal("untracked stop missing from retry queue")
+		}
+		h.p.resumeErr = nil
+		if reuse {
+			h.p.procs[2].Start++
+		}
+		h.step(time.Second)
+		if (h.p.resumes[321] > 0) == reuse || h.g.Snapshot(h.now).Frozen != 0 || len(h.g.pendingResume) != 0 {
+			t.Fatalf("incorrect recovery, reused=%v", reuse)
+		}
+	}
+
+	t.Run("recovers orphan stop while another app group is frozen", func(t *testing.T) {
+		h := newHarness(t, "192.0.2.1")
+		h.g.cfg.Apps = []string{"claude", "cursor"}
+		h.g.cfg.AppRules = map[string]config.Allow{
+			"cursor": {Countries: []string{"DE"}},
+		}
+		h.g.setConfig(h.g.cfg)
+		h.step(0)
+		// Shared group (claude) is OK on 192.0.2.1/US, cursor group is Suspect (needs DE).
+		h.probe("192.0.2.1", "US")
+		h.p.procs = append(h.p.procs, procs.Proc{PID: 555, Start: 77, PPID: 1, Name: "git", StopKnown: true, Stopped: true})
+		h.g.ownedStops[555] = 77
+		h.step(time.Second)
+		if h.p.resumes[555] != 1 {
+			t.Fatalf("expected untracked ownedStop to be resumed even while cursor group is frozen, got %d", h.p.resumes[555])
+		}
+		if _, left := h.g.ownedStops[555]; left {
+			t.Fatal("untracked ownedStop remained tracked after resume")
+		}
+	})
 }

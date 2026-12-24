@@ -143,7 +143,6 @@ var msgs = map[string]map[string]string{
 		"tg.hello":          "✅ SATOR Gate подключён к этому чату.",
 		"panel.close":       "Закрыть окно",
 		"panel.quit":        "Закрыть панель",
-		"trust":             "Доверять этой сети (без проверки IP)",
 		"trusted.on":        "Доверенная сеть: %s",
 		"dns.leak":          "⚠ DNS идёт мимо VPN: %s",
 		"report":            "Сообщить о проблеме…",
@@ -170,7 +169,12 @@ var msgs = map[string]map[string]string{
 		"ev.frozen.dns.b":   "IP через VPN, но DNS идёт через %s. Если не исправится за %s, закрою.",
 		"ev.blocked.dns.b":  "DNS идёт через %s мимо VPN. Включите DNS в настройках VPN.",
 		"panel.err.custom":  "Нужны название и хотя бы одно правило поиска",
-		"panel.err.trust":   "Не удалось узнать эту сеть: SATOR Gate не видит роутер (например, при подключении только через VPN)",
+		"panel.err.trust":   "Сеть изменилась или её не удалось сохранить. Проверьте роутер и повторите попытку.",
+
+		"panel.err.trust.vpn":        "Перед добавлением сети отключите VPN, системный прокси и раздельную маршрутизацию.",
+		"panel.err.trust.geo":        "Для этой страны доверие к роутеру отключено. Действуют обычные правила.",
+		"panel.err.trust.unverified": "Сначала дождитесь подтверждения реального IP и страны этой сети без VPN.",
+
 		"panel.err.country": "Нужен двухбуквенный код страны",
 		"update.available":  "Обновить до %s",
 		"update.installing": "Устанавливаю %s…",
@@ -308,7 +312,6 @@ var msgs = map[string]map[string]string{
 		"tg.hello":          "✅ SATOR Gate is connected to this chat.",
 		"panel.close":       "Close Window",
 		"panel.quit":        "Quit Panel",
-		"trust":             "Trust this network (no IP check)",
 		"trusted.on":        "Trusted network: %s",
 		"dns.leak":          "⚠ DNS bypasses the VPN: %s",
 		"report":            "Report a problem…",
@@ -335,7 +338,12 @@ var msgs = map[string]map[string]string{
 		"ev.frozen.dns.b":   "The IP goes through the VPN, but DNS goes through %s. If it isn't fixed within %s, I'll close it.",
 		"ev.blocked.dns.b":  "DNS goes through %s, around the VPN. Turn on DNS in your VPN settings.",
 		"panel.err.custom":  "A name and at least one match rule are needed",
-		"panel.err.trust":   "Can't identify this network: SATOR Gate doesn't see the router (e.g. when connected through a VPN only)",
+		"panel.err.trust":   "Network changed or could not be saved. Check the router and try again.",
+
+		"panel.err.trust.vpn":        "Turn off VPN, system proxy and split routing before adding a network.",
+		"panel.err.trust.geo":        "Router trust is disabled for this country. Normal rules apply.",
+		"panel.err.trust.unverified": "Wait until the real non-VPN IP and country of this network are confirmed first.",
+
 		"panel.err.country": "A two-letter country code is needed",
 		"update.available":  "Update to %s",
 		"update.installing": "Installing %s…",

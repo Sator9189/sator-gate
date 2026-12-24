@@ -106,6 +106,7 @@ type ProbeResult struct {
 	Gen                     uint64 // probe generation; stale results from previous networks/configs are dropped
 	IP, Country             string
 	DirectIP, DirectCountry string // populated in split_mode or when an OS system proxy / PAC is active
+	Tunnel                  bool   // VPN interface detected during this probe
 	Proxy                   string // active OS system proxy URL, if any
 	PAC                     string // active OS PAC URL (or "inline"/"wpad"), if any
 	Votes                   int    // how many IP services (or AI routes in split_mode) agreed on IP
@@ -133,6 +134,11 @@ type Deps struct {
 	AwaitOnboarding   func() bool   // when true, first-run auto-allow waits for user confirmation in the first-run window
 }
 
+type closingProc struct {
+	proc  procs.Proc
+	since time.Time
+}
+
 // group is a set of apps sharing one allow-list, with its own state.
 type group struct {
 	key           string // "" for the shared rules, else the app_rules key
@@ -145,7 +151,7 @@ type group struct {
 	awaitingProbe bool // provisional freeze after a pause
 	since         time.Time
 	frozen        map[int]procs.Proc
-	closing       map[int]time.Time
+	closing       map[int]closingProc
 	running       []procs.Proc
 	enforceErr    string
 	failedApps    map[string]string
@@ -157,7 +163,7 @@ func newGroup(key string, st Status) *group {
 		key:        key,
 		status:     st,
 		frozen:     map[int]procs.Proc{},
-		closing:    map[int]time.Time{},
+		closing:    map[int]closingProc{},
 		failedApps: map[string]string{},
 	}
 }
@@ -181,6 +187,7 @@ type Guard struct {
 	knownDirectIP           string
 	knownDirectCC           string
 	proxy, pac              string
+	tunnel                  bool
 	lastDirectIP            string
 	prevDirectIP            string
 	directIPChanged         bool
@@ -361,9 +368,38 @@ func (g *Guard) allowFor(gr *group) config.Allow {
 	return g.cfg.AppRules[gr.key]
 }
 
+func hasGeoBlockedRoute(routes []RouteResult) bool {
+	for _, rt := range routes {
+		if !rt.Error && isGeoBlockedAICountry(rt.Country) {
+			return true
+		}
+	}
+	return false
+}
+
+// A saved router is an exception only for a confirmed physical exit.
+// Suppressing trust falls back to normal rules, including explicit app allowances.
+func (g *Guard) trustStatus() (bool, string, string) {
+	n, saved := g.cfg.Trusted(g.netID)
+	switch {
+	case g.netID == "":
+		return false, "no_router", ""
+	case g.tunnel || g.proxy != "" || g.pac != "" || g.cfg.SplitMode:
+		return false, "vpn_active", n.Name
+	case isGeoBlockedAICountry(g.country) || isGeoBlockedAICountry(g.cc6) || isGeoBlockedAICountry(g.directCountry) || hasGeoBlockedRoute(g.routes):
+		return false, "geo_blocked", n.Name
+	case g.offline || g.transientMisses != 0 || !g.currentIPConfirmed() || g.country == "" ||
+		g.ip6Failed || len(g.ip6Others) > 0 || (g.ip6 != "" && g.cc6 == ""):
+		return false, "unverified_ip", n.Name
+	case saved:
+		return false, "already_trusted", ""
+	}
+	return true, "", ""
+}
+
 func (g *Guard) trusted() bool {
-	_, ok := g.cfg.Trusted(g.netID)
-	return ok
+	_, why, _ := g.trustStatus()
+	return why == "already_trusted"
 }
 
 func (g *Guard) ownsStop(p procs.Proc) bool {
@@ -795,6 +831,7 @@ func (g *Guard) clearMeasurements() {
 	g.votes, g.others = 0, nil
 	g.dns, g.dnsCC, g.routes, g.intel = "", "", nil, IntelInfo{}
 	g.netID = ""
+	g.tunnel = false
 }
 
 func (g *Guard) invalidateProbe(now time.Time) {
@@ -825,12 +862,8 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	g.probing = false
 	g.known = true
 
-	if r.NetID != g.netID {
-		g.netID = r.NetID
-		if n, ok := g.cfg.Trusted(r.NetID); ok {
-			g.emit(now, Event{Kind: EvTrusted, Network: n.Name})
-		}
-	}
+	wasTrusted := g.trusted()
+	previousRouter := g.netID
 
 	if g.cfg.SplitMode && r.DirectIP != "" {
 		if g.lastDirectIP != "" && r.DirectIP != g.lastDirectIP {
@@ -890,7 +923,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 
 	// Same anti-flap rule for a single unconfirmed poll on an unchanged tunnel
 	// (no foreign IP, no split-IP conflict): retry quickly in 2s before freezing.
-	if g.allOK() && !g.paused(now) && len(r.Others) == 0 && (r.IP == "" || r.IP == g.ip) && g.transientMisses == 0 {
+	if !wasTrusted && g.allOK() && !g.paused(now) && len(r.Others) == 0 && (r.IP == "" || r.IP == g.ip) && g.transientMisses == 0 {
 		need := g.cfg.Need()
 		if g.cfg.SplitMode {
 			n := countIPRoutes(r.Routes)
@@ -902,7 +935,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 				need = max(1, g.cfg.MinAgree)
 			}
 		}
-		if r.Votes < need || ((g.cfg.SplitMode || g.cfg.RouteCheck) && !g.trusted() && !g.probeHasRouteBypass(r) && g.anyGroupRouteFailedFor(r.Routes)) {
+		if r.Votes < need || ((g.cfg.SplitMode || g.cfg.RouteCheck) && !g.probeHasRouteBypass(r) && g.anyGroupRouteFailedFor(r.Routes)) {
 			g.transientMisses++
 			g.nextCheck = now.Add(2 * time.Second)
 			return
@@ -931,6 +964,11 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	g.dns, g.dnsCC = r.DNS, r.DNSCountry
 	g.routes = append([]RouteResult(nil), r.Routes...)
 	g.intel = r.Intel
+	g.netID, g.tunnel = r.NetID, r.Tunnel
+	if (!wasTrusted || previousRouter != g.netID) && g.trusted() {
+		n, _ := g.cfg.Trusted(g.netID)
+		g.emit(now, Event{Kind: EvTrusted, Network: n.Name})
+	}
 
 	if !g.cfg.AllowInitialized && g.cfg.Allow.IsEmpty() && len(g.cfg.AppRules) == 0 && !g.d.ConfigReadOnly && g.canAutoAllow(r) {
 		// First run: persist the confirmed IP before mutating in-memory config so disk failure never diverges.
@@ -1358,24 +1396,23 @@ func (g *Guard) event(gr *group, kind EventKind, apps []string, notify bool) Eve
 }
 
 func (g *Guard) toOK(now time.Time, gr *group) {
-	switch gr.status {
-	case Suspect:
-		if len(gr.frozen) > 0 && gr.reason != NetChanged && !gr.awaitingProbe {
-			g.emit(now, g.event(gr, EvResumed, procs.AppNames(mapValues(gr.frozen)), true))
-		}
-	case Blocked:
+	notify := gr.status == Suspect && gr.reason != NetChanged && !gr.awaitingProbe
+	if gr.status == Blocked {
 		g.emit(now, g.event(gr, EvUnblocked, gr.names(), true))
+	}
+	resumed := g.resume(gr)
+	if notify && len(resumed) > 0 {
+		g.emit(now, g.event(gr, EvResumed, procs.AppNames(resumed), true))
 	}
 	gr.status, gr.reason = OK, NoReason
 	gr.directOnly, gr.awaitingProbe = false, false
-	g.resume(gr)
-	gr.closing = map[int]time.Time{}
+	gr.closing = map[int]closingProc{}
 }
 
 func (g *Guard) toSuspect(now time.Time, gr *group, r Reason, directOnly bool) {
 	gr.status, gr.reason, gr.since = Suspect, r, now
 	gr.directOnly = directOnly
-	gr.closing = map[int]time.Time{}
+	gr.closing = map[int]closingProc{}
 	g.nextCheck = now
 	g.enforce(now) // freeze right now, not on the next tick
 	g.announceFrozen(now, gr)
@@ -1402,13 +1439,14 @@ func (g *Guard) toBlocked(now time.Time, gr *group) {
 		} else {
 			delete(g.ownedStops, pid)
 		}
-		gr.closing[pid] = now
+		gr.closing[pid] = closingProc{proc: p, since: now}
 	}
 	gr.frozen = map[int]procs.Proc{}
 	g.emit(now, g.event(gr, EvBlocked, apps, len(apps) > 0))
 }
 
-func (g *Guard) resume(gr *group) {
+func (g *Guard) resume(gr *group) []procs.Proc {
+	var done []procs.Proc
 	gr.enforceErr = ""
 	gr.failedApps = map[string]string{}
 	resumed := map[int]bool{}
@@ -1422,6 +1460,7 @@ func (g *Guard) resume(gr *group) {
 		delete(gr.frozen, pid)
 		delete(g.ownedStops, pid)
 		resumed[pid] = true
+		done = append(done, p)
 	}
 	for i, p := range gr.running {
 		if resumed[p.PID] {
@@ -1440,8 +1479,10 @@ func (g *Guard) resume(gr *group) {
 			}
 			gr.running[i].Stopped = false
 			delete(g.ownedStops, p.PID)
+			done = append(done, p)
 		}
 	}
+	return done
 }
 
 func (g *Guard) resumeAll() {
@@ -1480,6 +1521,14 @@ func (g *Guard) anyAlarm() bool {
 
 func (g *Guard) ownerOf(p procs.Proc) *group {
 	for _, gr := range g.groups {
+		if p.AppID != "" {
+			for _, t := range gr.tgts {
+				if t.ID == p.AppID {
+					return gr
+				}
+			}
+			continue
+		}
 		if len(procs.Filter([]procs.Proc{p}, gr.tgts, g.d.Self)) > 0 {
 			return gr
 		}
@@ -1491,7 +1540,12 @@ func (g *Guard) ownerOf(p procs.Proc) *group {
 func (g *Guard) releaseUntargeted() {
 	for _, gr := range g.groups {
 		for pid, p := range gr.frozen {
-			if len(procs.Filter([]procs.Proc{p}, gr.tgts, g.d.Self)) == 0 {
+			if to := g.ownerOf(p); to != gr {
+				if to != nil && to.status != OK {
+					to.frozen[pid] = p
+					delete(gr.frozen, pid)
+					continue
+				}
 				if err := g.d.Procs.Resume(p); err != nil {
 					g.pendingResume[pid] = p
 					g.enforceErr = "resume " + p.Name + ": " + err.Error()
@@ -1511,19 +1565,18 @@ func (g *Guard) enforce(now time.Time) {
 		return
 	}
 	g.enforceErr = ""
-	aliveAll := map[int]bool{}
-	aliveStart := make(map[int]int64, len(all))
-	for _, p := range all {
-		aliveAll[p.PID] = true
-		aliveStart[p.PID] = p.Start
+
+	live := make(map[int]*procs.Proc, len(all))
+	for i := range all {
+		live[all[i].PID] = &all[i]
 	}
 	for pid, start := range g.ownedStops {
-		if s, ok := aliveStart[pid]; !ok || s != start {
+		if p := live[pid]; p == nil || p.Start != start {
 			delete(g.ownedStops, pid)
 		}
 	}
 	for pid, p := range g.pendingResume {
-		if !aliveAll[pid] {
+		if cur := live[pid]; cur == nil || cur.Start != p.Start {
 			delete(g.pendingResume, pid)
 			continue
 		}
@@ -1577,14 +1630,73 @@ func (g *Guard) enforce(now time.Time) {
 	for _, gr := range g.groups {
 		gr.running = nil
 	}
+	matched := make(map[int]*group, len(list))
 	for _, p := range list {
 		if gr := groupOf[p.AppID]; gr != nil {
 			gr.running = append(gr.running, p)
+			matched[p.PID] = gr
 		}
 	}
-
+	// A stopped or closing child may be reparented to launchd. Keep enforcing
+	// the original policy while the same process lives, even after losing its parent.
+	for _, gr := range g.groups {
+		for pid, p := range gr.frozen {
+			cur := live[pid]
+			switch {
+			case cur == nil || cur.Start != p.Start:
+				delete(gr.frozen, pid)
+			case matched[pid] == nil:
+				orphan := *cur
+				orphan.AppID, orphan.App = p.AppID, p.App
+				gr.running = append(gr.running, orphan)
+				matched[pid] = gr
+			case matched[pid] != gr:
+				delete(gr.frozen, pid)
+			}
+		}
+		for pid, cl := range gr.closing {
+			cur := live[pid]
+			switch {
+			case cur == nil || cur.Start != cl.proc.Start:
+				delete(gr.closing, pid)
+			case matched[pid] == nil:
+				orphan := *cur
+				orphan.AppID, orphan.App = cl.proc.AppID, cl.proc.App
+				gr.running = append(gr.running, orphan)
+				matched[pid] = gr
+			case matched[pid] != gr:
+				delete(gr.closing, pid)
+			}
+		}
+	}
 	for _, gr := range g.groups {
 		g.enforceGroup(now, gr)
+	}
+	if len(g.ownedStops) > 0 {
+		for _, p := range all {
+			if !g.ownsStop(p) {
+				continue
+			}
+			if _, waiting := g.pendingResume[p.PID]; waiting {
+				continue
+			}
+			if gr := matched[p.PID]; gr != nil {
+				if !g.paused(now) && gr.status != OK {
+					continue
+				}
+				if _, tracked := gr.frozen[p.PID]; tracked || p.Stopped {
+					continue
+				}
+			}
+			if !p.StopKnown || p.Stopped {
+				if err := g.d.Procs.Resume(p); err != nil {
+					g.pendingResume[p.PID] = p
+					g.enforceErr = "resume " + p.Name + ": " + err.Error()
+					continue
+				}
+			}
+			delete(g.ownedStops, p.PID)
+		}
 	}
 }
 
@@ -1635,14 +1747,15 @@ func (g *Guard) enforceGroup(now time.Time, gr *group) {
 				}
 			}
 		case Blocked:
-			if t, ok := gr.closing[p.PID]; ok {
-				if now.Sub(t) >= g.cfg.CloseTimeout.D() {
+			if cl, ok := gr.closing[p.PID]; ok {
+				if now.Sub(cl.since) >= g.cfg.CloseTimeout.D() {
 					if err := g.d.Procs.Kill(p); err != nil {
 						msg := "kill " + p.Name + ": " + err.Error()
 						gr.enforceErr = msg
 						gr.failedApps[p.AppID] = msg
 					} else {
 						delete(gr.failedApps, p.AppID)
+						delete(g.ownedStops, p.PID)
 					}
 				}
 				continue
@@ -1653,14 +1766,9 @@ func (g *Guard) enforceGroup(now time.Time, gr *group) {
 				gr.enforceErr = msg
 				gr.failedApps[p.AppID] = msg
 			} else {
-				gr.closing[p.PID] = now
+				gr.closing[p.PID] = closingProc{proc: p, since: now}
 				started = append(started, p)
 			}
-		}
-	}
-	for pid := range gr.frozen {
-		if !alive[pid] {
-			delete(gr.frozen, pid)
 		}
 	}
 	for pid := range gr.closing {
@@ -1898,10 +2006,15 @@ func (g *Guard) allowCurrentCountry(now time.Time) (bool, error) {
 
 // TrustCurrentNetwork marks the local network SATOR Gate is on as trusted.
 func (g *Guard) TrustCurrentNetwork(now time.Time, name string) bool {
+	return g.TrustNetwork(now, "", name)
+}
+
+// TrustNetwork rejects stale panel submissions after a router change.
+func (g *Guard) TrustNetwork(now time.Time, expectedID, name string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	defer g.publish(now)
-	if g.netID == "" || g.trusted() {
+	if ok, _, _ := g.trustStatus(); !ok || (expectedID != "" && g.netID != expectedID) {
 		return false
 	}
 	if name = strings.TrimSpace(name); name == "" {
@@ -1941,7 +2054,7 @@ func (g *Guard) Pause(now time.Time, d time.Duration) {
 	for _, gr := range g.groups {
 		gr.status, gr.reason = OK, NoReason
 		gr.directOnly, gr.awaitingProbe = false, false
-		gr.closing = map[int]time.Time{}
+		gr.closing = map[int]closingProc{}
 	}
 	g.resumeAll()
 	g.emit(now, Event{Kind: EvPaused, Dur: d})

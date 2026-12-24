@@ -149,6 +149,7 @@ func TestHardenProfilePermsAndReloadUpdatesLastGood(t *testing.T) {
 }
 
 func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
 	var (
 		mu             sync.Mutex
 		updatesJSON    string
@@ -488,6 +489,70 @@ func TestRunnerProbeMeasuresDirectPathWhenSystemProxyActive(t *testing.T) {
 			}
 		case <-time.After(4 * time.Second):
 			t.Fatal("timed out waiting for probe with direct_check off")
+		}
+	})
+}
+
+func TestIPv4OnlyRouterCanBeTrustedWithCheckIPv6Enabled(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
+	prevV6 := currentGlobalIPv6
+	defer func() { currentGlobalIPv6 = prevV6 }()
+
+	cfg := config.Default()
+	cfg.AllowInitialized = true
+	cfg.Allow.Countries = []string{"US"}
+	cfg.CheckIPv6 = true
+	cfg.SplitMode = false
+	cfg.RouteCheck = false
+
+	v4 := netwatch.IPResult{IP: "203.0.113.10", Votes: 2}
+	countryOf := func(string) string { return "NL" }
+	now := time.Now()
+
+	t.Run("ipv4 only host", func(t *testing.T) {
+		currentGlobalIPv6 = func() bool { return false }
+		pr := assembleProbeResult(cfg, guard.ProbeResult{NetID: "aa:bb:cc:dd:ee:ff"}, v4, nil, netwatch.IPResult{}, netwatch.ErrOffline, nil, countryOf)
+		if pr.IP6Failed {
+			t.Fatalf("IPv4-only host must not mark IP6Failed: %+v", pr)
+		}
+		g := guard.New(cfg, guard.Deps{
+			Fingerprint: func() string { return "en0=192.168.1.2" },
+			StartProbe:  func(uint64, *config.Config) {},
+			Procs:       noopProcs{},
+		})
+		g.Step(now)
+		g.HandleProbe(now, pr)
+		s := g.Snapshot(now)
+		if !s.CanTrust || s.TrustBlock != "" {
+			t.Fatalf("expected IPv4-only router to be trustable, got canTrust=%v block=%q", s.CanTrust, s.TrustBlock)
+		}
+		if !g.TrustNetwork(now, "aa:bb:cc:dd:ee:ff", "Home") {
+			t.Fatal("TrustNetwork rejected confirmed IPv4-only router")
+		}
+		if got := g.Snapshot(now); got.Network != "Home" || !got.AllowedNow {
+			t.Fatalf("expected active trusted network, got %+v", got)
+		}
+	})
+
+	t.Run("global ipv6 present but probe failed", func(t *testing.T) {
+		currentGlobalIPv6 = func() bool { return true }
+		pr := assembleProbeResult(cfg, guard.ProbeResult{NetID: "aa:bb:cc:dd:ee:ff"}, v4, nil, netwatch.IPResult{}, netwatch.ErrOffline, nil, countryOf)
+		if !pr.IP6Failed {
+			t.Fatalf("expected IP6Failed when host has global IPv6 and probe fails: %+v", pr)
+		}
+		g := guard.New(cfg, guard.Deps{
+			Fingerprint: func() string { return "en0=192.168.1.2" },
+			StartProbe:  func(uint64, *config.Config) {},
+			Procs:       noopProcs{},
+		})
+		g.Step(now)
+		g.HandleProbe(now, pr)
+		s := g.Snapshot(now)
+		if s.CanTrust || s.TrustBlock != "unverified_ip" {
+			t.Fatalf("expected unverified_ip when IPv6 probe failed on IPv6 host, got canTrust=%v block=%q", s.CanTrust, s.TrustBlock)
+		}
+		if g.TrustNetwork(now, "aa:bb:cc:dd:ee:ff", "Home") {
+			t.Fatal("TrustNetwork accepted router with failed IPv6 probe")
 		}
 	})
 }

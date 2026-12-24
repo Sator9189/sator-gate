@@ -51,7 +51,7 @@ type Tray struct {
 	mSettings, mLog, mAutostart             *systray.MenuItem
 	mBar, mBarIP, mBarCountry, mBarIcon     *systray.MenuItem
 	mAbout, mStudio, mQuit                  *systray.MenuItem
-	mUpdate, mPanel, mTrust, mDNS, mReport  *systray.MenuItem
+	mUpdate, mPanel, mDNS, mReport          *systray.MenuItem
 	mOpen                                   *systray.MenuItem // "Open SATOR Gate": the tray window
 	pop                                     *popover
 	latest                                  update.Release
@@ -135,8 +135,6 @@ func (t *Tray) onReady() {
 	t.mAllowCountry = item("")
 	t.mAllowIP.Hide()
 	t.mAllowCountry.Hide()
-	t.mTrust = item(T("trust"))
-	t.mTrust.Hide()
 	t.mCheck = systray.AddMenuItem(T("check"), "")
 	t.mPause = systray.AddMenuItem(T("pause"), "")
 	t.mP15 = t.mPause.AddSubMenuItem(T("pause.15m"), "")
@@ -244,9 +242,6 @@ func (t *Tray) loop() {
 			if !t.pop.send("show") {
 				OpenPanel("")
 			}
-		case <-t.mTrust.ClickedCh:
-			t.G.TrustCurrentNetwork(time.Now(), "")
-			OpenPanel("networks") // to give it a name
 		case <-t.mReport.ClickedCh:
 			_ = app.OpenURL(app.ReportURL(t.Version))
 		case <-t.mCheck.ClickedCh:
@@ -454,7 +449,6 @@ func (t *Tray) render(s guard.Snapshot, evs []guard.Event) {
 	t.mAllowed.SetTitle(T("allowed.summary", allowedSummary(cfg.Allow)))
 	showIf(t.mDNS, s.DNSLeak)
 	t.mDNS.SetTitle(T("dns.leak", IPWithCountry(s.DNS, s.DNSCountry)))
-	showIf(t.mTrust, s.NetID != "" && s.Network == "" && !s.Paused())
 	if s.Network != "" {
 		t.mAllowed.SetTitle(T("trusted.on", s.Network))
 	}

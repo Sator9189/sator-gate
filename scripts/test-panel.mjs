@@ -66,6 +66,7 @@ globalThis.__panel = {
   globalBanners,
   settings,
   overview,
+  networks,
   allowNowCard,
   ruleEditor,
 };
@@ -421,4 +422,20 @@ test("direct check modes render in settings, deep check and tray", () => {
 test("panel and tray sources contain zero forbidden long or en dashes", () => {
   assert.equal(/[\u2014\u2013]/.test(appSrcFull), false, "app.js must not contain em/en dashes");
   assert.equal(/[\u2014\u2013]/.test(popSrcFull), false, "pop.js must not contain em/en dashes");
+});
+
+test("router trust is available only in the full panel for a confirmed router", () => {
+  const panel = loadPanelVM();
+  const state = { lang: "ru", netId: "router", trusted: [] };
+  panel.setS({ ...state, canTrust: true });
+  assert.match(panel.networks(), /id="trustBtn" data-router="router"/);
+  for (const trustBlock of ["vpn_active", "geo_blocked", "unverified_ip"]) {
+    panel.setS({ ...state, trusted: [{ id: "router", name: "home", current: false, suppressed: true }], canTrust: false, trustBlock, trustedSuppressed: "home" });
+    const html = panel.networks();
+    assert.doesNotMatch(html, /trustBtn|trust_vpn|trust_geo|trust_unverified|badge ok/);
+    assert.match(html, /badge frozen/);
+    assert.match(html, /обычные правила/);
+  }
+  assert.doesNotMatch(popSrcFull, /trust_network/);
+  assert.doesNotMatch(appSrcFull, /data-op="trust_network"/);
 });

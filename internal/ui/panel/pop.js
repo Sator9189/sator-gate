@@ -42,7 +42,6 @@ const L = {
     ob_country_ok: "Страна разрешена: {country}. Нажмите «Готово».",
     ob_ip_ok: "Адрес сохранён в разрешённых. Нажмите «Готово».",
     ob_off: "Тогда включи VPN: как только появится его адрес, нажми «Разрешить этот IP» ниже. До этого программы на паузе.",
-    ob_trust_btn: "Доверять этой сети (дома без VPN)",
     ob_trusted_ok: "Сеть добавлена в доверенные. Нажмите «Готово».",
     ob_country: "Разрешить всю страну", ob_apps: "Ещё запущено, защищать?", ob_ping: "",
     ob_ping_d: "", ob_done: "Готово",
@@ -68,13 +67,13 @@ const L = {
     protect: "Защищаю", frozen_l: "На паузе", none: "Защищаемые приложения не запущены", none_set: "Приложения не выбраны.", choose: "Выбрать",
     unprotected_l: "Запущены, но без защиты",
     running: "работает", frozen: "пауза", blocked: "закрыто", app_err: "ошибка паузы",
-    pause: "Пауза", check: "Проверить IP", trust: "Эта сеть\nдоверенная", trusted_a: "Сеть\nдоверенная", panel: "Панель",
+    pause: "Пауза", check: "Проверить IP", trusted_a: "Сеть\nдоверенная", panel: "Панель",
     p15: "15 мин", p60: "1 час", pF: "До перезапуска", unpause: "Включить защиту",
     allow_ip: "Разрешить этот IP", allow_country: "Разрешить всю страну", pause15: "Пауза защиты на 15 мин",
     upd: "SATOR Gate", upd_btn: "Обновить", whats: "Что нового", hide: "Скрыть", installing: "Обновляю до", of: "из", mb: "МБ",
     upd_note: "Проверю контрольную сумму и перезапущусь. Защита не выключится.",
     updated: "Обновлено до", all: "Все изменения",
-    open: "Открыть панель →", checked: "Проверяю", trusted_t: "Сеть добавлена в доверенные",
+    open: "Открыть панель →", checked: "Проверяю",
   },
   en: {
     ob_t: "Hi! A one-minute setup", ob_ip: "Allowed current address:", ob_ip_pending: "Current address (apps wait paused):", ob_q: "Is this your VPN's address?", ob_yes: "Yes, the VPN", ob_no: "No",
@@ -83,7 +82,6 @@ const L = {
     ob_country_ok: "Country allowed: {country}. Press \"Done\".",
     ob_ip_ok: "Address saved as allowed. Press \"Done\".",
     ob_off: "Then turn the VPN on: once its address shows up, press \"Allow this IP\" below. Until then the apps stay paused.",
-    ob_trust_btn: "Trust this network (at home without VPN)",
     ob_trusted_ok: "Network added to trusted. Press \"Done\".",
     ob_country: "Allow the whole country", ob_apps: "Also running, protect them?", ob_ping: "",
     ob_ping_d: "", ob_done: "Done",
@@ -109,13 +107,13 @@ const L = {
     protect: "Protecting", frozen_l: "Paused", none: "No protected apps are running", none_set: "No apps selected.", choose: "Choose",
     unprotected_l: "Running, not protected",
     running: "running", frozen: "paused", blocked: "closed", app_err: "pause error",
-    pause: "Pause", check: "Check IP", trust: "Trust this\nnetwork", trusted_a: "Trusted\nnetwork", panel: "Panel",
+    pause: "Pause", check: "Check IP", trusted_a: "Trusted\nnetwork", panel: "Panel",
     p15: "15 min", p60: "1 hour", pF: "Until restart", unpause: "Turn protection on",
     allow_ip: "Allow this IP", allow_country: "Allow the whole country", pause15: "Pause protection for 15 min",
     upd: "SATOR Gate", upd_btn: "Update", whats: "What's new", hide: "Hide", installing: "Updating to", of: "of", mb: "MB",
     upd_note: "I'll check the checksum and restart. Protection stays on.",
     updated: "Updated to", all: "All changes",
-    open: "Open the panel →", checked: "Checking", trusted_t: "Network added to trusted",
+    open: "Open the panel →", checked: "Checking",
   },
 };
 
@@ -308,13 +306,10 @@ function onboardCard() {
     } else {
       q = `<div class="note ob-ok">${t("ob_ip_ok")}</div>`;
     }
-  } else if (obAnswer === "trusted" || (obAnswer === "no" && S.network)) {
+  } else if (obAnswer === "no" && S.network) {
     q = `<div class="note ob-ok">${t("ob_trusted_ok")}</div>`;
   } else if (obAnswer === "no") {
-    const trustBtn = S.netId && !S.network
-      ? `<div class="b"><button class="btn" data-do="ob_trust">${t("ob_trust_btn")}</button></div>`
-      : "";
-    q = `<div class="note">${t("ob_off")}</div>${trustBtn}`;
+    q = `<div class="note">${t("ob_off")}</div>`;
   }
   const sug = (o.suggest || []).map((a) => `<button class="sug" data-op="toggle_app" data-app="${esc(a.id)}"><span class="av" style="${avatar(a.name)}">${appGlyph(a, 16)}</span>${esc(a.name)} <span>+</span></button>`).join("");
   return `<div class="upd ob"><div class="h"><span class="v">${t("ob_t")}</span></div>
@@ -481,9 +476,7 @@ function actions() {
   }
   const third = S.network
     ? `<button class="act" data-panel="networks">${svg("homeok")}${br(t("trusted_a"))}</button>`
-    : S.netId
-      ? `<button class="act" data-do="trust">${svg("home")}${br(t("trust"))}</button>`
-      : `<button class="act" data-panel="overview">${svg("panel")}${t("panel")}</button>`;
+    : `<button class="act" data-panel="overview">${svg("panel")}${t("panel")}</button>`;
   return `<div class="acts">
     <button class="act ${pauseOpen ? "on" : ""}" data-do="pause">${svg("pause")}${t("pause")}</button>
     <button class="act" data-do="check">${svg("check")}${t("check")}</button>
@@ -588,13 +581,6 @@ document.addEventListener("click", async (e) => {
       render();
       break;
     case "ob_no": obAnswer = "no"; await api("onboard_not_vpn"); lastHTML = ""; render(); break;
-    case "ob_trust":
-      if (await api("trust_network")) {
-        obAnswer = "trusted";
-        lastHTML = "";
-        render();
-      }
-      break;
     case "ob_done":
       if (!obAnswer) break;
       await api("onboard_done", { value: document.getElementById("obPing")?.checked ? "on" : "off" });
@@ -603,7 +589,6 @@ document.addEventListener("click", async (e) => {
       render();
       break;
     case "check": triggerCheckAnim(); toast(t("checked") + "…"); await api("check_now"); break;
-    case "trust": if (await api("trust_network")) toast(t("trusted_t")); break;
   }
 });
 

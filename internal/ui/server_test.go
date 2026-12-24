@@ -630,3 +630,61 @@ func TestDirectCheckRoundTripsThroughPanelSettings(t *testing.T) {
 		t.Fatal("panel accepted an unsupported direct_check value")
 	}
 }
+
+func TestTrustActionChecksCurrentRouter(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
+	cfg := config.Default()
+	cfg.AllowInitialized = true
+	cfg.Allow.Countries = []string{"US"}
+	g := guard.New(cfg, guard.Deps{Fingerprint: func() string { return "x" }, StartProbe: func(uint64, *config.Config) {}, Procs: noProcs{}})
+	s := &Server{G: g, Stats: app.LoadStats(), Procs: noProcs{}, first: &onboarding{}, news: &whatsNew{}}
+	now := time.Now()
+	g.Step(now)
+	r := guard.ProbeResult{IP: "203.0.113.7", Country: "NL", Votes: 2, NetID: "new", Tunnel: true}
+	g.HandleProbe(now, r)
+	a := action{Op: "trust_network", App: "new", Value: "home"}
+	if s.apply(a) == nil {
+		t.Fatal("accepted a tunnel")
+	}
+	r.Tunnel = false
+	g.HandleProbe(now, r)
+	for _, id := range []string{"", "old"} {
+		a.App = id
+		if s.apply(a) == nil {
+			t.Fatal("accepted stale router")
+		}
+	}
+	a.App = "new"
+	if err := s.apply(a); err != nil || g.Snapshot(now).Network != "home" {
+		t.Fatalf("failed to save current router: %v", err)
+	}
+	readTrusted := func() (current, suppressed bool) {
+		rec := httptest.NewRecorder()
+		s.state(rec, httptest.NewRequest("GET", "/api/state", nil))
+		var got struct {
+			Trusted []struct {
+				ID         string `json:"id"`
+				Current    bool   `json:"current"`
+				Suppressed bool   `json:"suppressed"`
+			} `json:"trusted"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Trusted) != 1 || got.Trusted[0].ID != "new" {
+			t.Fatalf("unexpected trusted payload: %+v", got.Trusted)
+		}
+		return got.Trusted[0].Current, got.Trusted[0].Suppressed
+	}
+	if cur, sup := readTrusted(); !cur || sup {
+		t.Fatalf("expected active router current=true suppressed=false, got %v/%v", cur, sup)
+	}
+	r.Country = "CN"
+	g.HandleProbe(now, r)
+	if g.Snapshot(now).AllowedNow {
+		t.Fatal("router overrode country restriction")
+	}
+	if cur, sup := readTrusted(); cur || !sup {
+		t.Fatalf("expected suppressed router current=false suppressed=true, got %v/%v", cur, sup)
+	}
+}
