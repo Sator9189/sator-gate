@@ -34,6 +34,7 @@ type Rule struct {
 type Preset struct {
 	ID, Name string
 	Browser  bool // frozen whole, with every tab; listed separately
+	Terminal bool // CLI or hybrid app whose processes can ignore the OS system proxy
 	Darwin   Rule
 	Windows  Rule
 	Linux    Rule
@@ -52,7 +53,7 @@ func (p Preset) Rule() Rule {
 
 // Presets are the apps people most often keep behind a VPN.
 var Presets = []Preset{
-	{ID: "claude", Name: "Claude",
+	{ID: "claude", Name: "Claude", Terminal: true,
 		Darwin:  Rule{Paths: []string{"/Claude.app/"}, Names: []string{"claude"}, Args: []string{"@anthropic-ai/claude-code"}},
 		Windows: Rule{Names: []string{"claude"}, Paths: []string{`\AnthropicClaude\`}},
 		Linux:   Rule{Names: []string{"claude"}, Args: []string{"@anthropic-ai/claude-code"}}},
@@ -60,7 +61,7 @@ var Presets = []Preset{
 		Darwin:  Rule{Paths: []string{"/ChatGPT.app/"}},
 		Windows: Rule{Names: []string{"ChatGPT"}},
 		Linux:   Rule{Names: []string{"chatgpt"}}},
-	{ID: "codex", Name: "Codex",
+	{ID: "codex", Name: "Codex", Terminal: true,
 		Darwin:  Rule{Paths: []string{"/Codex.app/"}, Names: []string{"codex"}, Args: []string{"@openai/codex"}},
 		Windows: Rule{Names: []string{"codex"}},
 		Linux:   Rule{Names: []string{"codex"}, Args: []string{"@openai/codex"}}},
@@ -72,11 +73,11 @@ var Presets = []Preset{
 		Darwin:  Rule{Paths: []string{"/Windsurf.app/"}},
 		Windows: Rule{Names: []string{"Windsurf"}},
 		Linux:   Rule{Names: []string{"windsurf"}}},
-	{ID: "copilot", Name: "GitHub Copilot",
+	{ID: "copilot", Name: "GitHub Copilot", Terminal: true,
 		Darwin:  Rule{Names: []string{"copilot"}, Args: []string{"@github/copilot"}},
 		Windows: Rule{Names: []string{"copilot"}},
 		Linux:   Rule{Names: []string{"copilot"}, Args: []string{"@github/copilot"}}},
-	{ID: "gemini", Name: "Gemini CLI",
+	{ID: "gemini", Name: "Gemini CLI", Terminal: true,
 		Darwin:  Rule{Names: []string{"gemini"}, Args: []string{"@google/gemini-cli"}},
 		Windows: Rule{Names: []string{"gemini"}},
 		Linux:   Rule{Names: []string{"gemini"}, Args: []string{"@google/gemini-cli"}}},
@@ -84,7 +85,7 @@ var Presets = []Preset{
 		Darwin:  Rule{Paths: []string{"/Antigravity.app/"}},
 		Windows: Rule{Names: []string{"Antigravity"}},
 		Linux:   Rule{Names: []string{"antigravity"}}},
-	{ID: "kimi", Name: "Kimi Code",
+	{ID: "kimi", Name: "Kimi Code", Terminal: true,
 		Darwin:  Rule{Names: []string{"kimi"}, Paths: []string{"/Kimi Code.app/", "/Kimi.app/", "/.kimi-code/"}, Args: []string{"kimi"}},
 		Windows: Rule{Names: []string{"kimi", "Kimi Code"}},
 		Linux:   Rule{Names: []string{"kimi"}, Paths: []string{"/.kimi-code/"}, Args: []string{"kimi"}}},
@@ -194,9 +195,22 @@ func (r Rule) Match(p Proc) bool {
 
 // Target is a named rule to look for.
 type Target struct {
-	ID   string // preset id, or a custom app's lowercased name (the key in app_rules)
-	Name string
-	Rule Rule
+	ID         string // preset id, or a custom app's lowercased name (the key in app_rules)
+	Name       string
+	Rule       Rule
+	UsesDirect bool // true when processes of this target may bypass the OS system proxy
+}
+
+func customRuleUsesDirect(r Rule) bool {
+	if len(r.Names) > 0 || len(r.Args) > 0 || len(r.Paths) == 0 {
+		return true
+	}
+	for _, p := range r.Paths {
+		if !strings.Contains(strings.ToLower(filepath.ToSlash(p)), ".app/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Targets builds the list of apps to protect from the config, deduplicated by ID/name.
@@ -212,7 +226,7 @@ func Targets(c *config.Config) []Target {
 		if p, ok := PresetByID(key); ok {
 			seenID[p.ID] = true
 			seenName[strings.ToLower(p.Name)] = true
-			ts = append(ts, Target{ID: p.ID, Name: p.Name, Rule: p.Rule()})
+			ts = append(ts, Target{ID: p.ID, Name: p.Name, Rule: p.Rule(), UsesDirect: p.Terminal})
 		}
 	}
 	for _, a := range c.CustomApps {
@@ -222,7 +236,8 @@ func Targets(c *config.Config) []Target {
 		}
 		seenID[id] = true
 		seenName[id] = true
-		ts = append(ts, Target{ID: id, Name: a.Name, Rule: ParseMatch(a.Match)})
+		r := ParseMatch(a.Match)
+		ts = append(ts, Target{ID: id, Name: a.Name, Rule: r, UsesDirect: customRuleUsesDirect(r)})
 	}
 	return ts
 }

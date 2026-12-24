@@ -39,7 +39,10 @@ type Runner struct {
 	OnConfigError func(error)
 }
 
-var newProcs = procs.New
+var (
+	newProcs         = procs.New
+	currentProxyInfo = netwatch.SystemProxyInfo
+)
 
 func NewRunner(ctx context.Context, cfg *config.Config, readOnlyConfig ...bool) *Runner {
 	ro := len(readOnlyConfig) > 0 && readOnlyConfig[0]
@@ -119,9 +122,15 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 
 	go func() {
 		defer cancel()
-		res := guard.ProbeResult{Gen: gen}
+		pinfo := currentProxyInfo()
+		res := guard.ProbeResult{Gen: gen, PAC: pinfo.PAC}
+		if pinfo.URL != nil {
+			res.Proxy = pinfo.URL.String()
+		}
 		var v4 netwatch.IPResult
 		var err4 error = netwatch.ErrOffline
+		var directV4 netwatch.IPResult
+		var directErr4 error = netwatch.ErrOffline
 		var v6 netwatch.IPResult
 		var err6 error = netwatch.ErrOffline
 		var routeChecks []netwatch.RouteCheck
@@ -136,6 +145,17 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 			}
 			v4, err4 = netwatch.PublicIP(pctx, c.IPServices, httpTimeout, false, c.Need())
 		}()
+
+		// When an OS system proxy is active in regular VPN mode, also measure the direct
+		// path bypassing the proxy so terminal programs (Claude Code, Codex, git, CLI tools)
+		// cannot silently exit through an unallowed home IP while the proxy IP looks green.
+		if !c.SplitMode && c.DirectCheck != "off" && pinfo.URL != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				directV4, directErr4 = netwatch.PublicIPDirect(pctx, c.IPServices, httpTimeout, false, 1)
+			}()
+		}
 
 		if c.CheckIPv6 && !c.SplitMode {
 			wg.Add(1)
@@ -172,6 +192,19 @@ func (r *Runner) probe(gen uint64, c *config.Config) {
 		res = assembleProbeResult(c, res, v4, err4, v6, err6, routeChecks, func(ip string) string {
 			return r.geo.Country(pctx, ip, httpTimeout)
 		})
+		if !c.SplitMode && c.DirectCheck != "off" {
+			if pinfo.URL != nil && directErr4 == nil && directV4.IP != "" {
+				res.DirectIP = directV4.IP
+				if directV4.IP == res.IP && res.Country != "" {
+					res.DirectCountry = res.Country
+				} else {
+					res.DirectCountry = r.geo.Country(pctx, directV4.IP, httpTimeout)
+				}
+			} else if pinfo.URL == nil && pinfo.PAC != "" && res.Err == nil && res.IP != "" {
+				res.DirectIP = res.IP
+				res.DirectCountry = res.Country
+			}
+		}
 
 		// Advisory IP intelligence never blocks urgent guard decisions: use cache
 		// immediately and warm unknown IPs asynchronously in the background.
@@ -361,6 +394,7 @@ func HardenProfilePerms() {
 		"stats.json",
 		"telegram.json",
 		"panel.json",
+		"onboarded",
 		"sator-gate-report.txt",
 	} {
 		p := filepath.Join(dir, name)

@@ -36,7 +36,8 @@ async function authFetch(url, opts = {}, timeoutMs = 4000) {
 
 const L = {
   ru: {
-    ob_t: "Привет! Настроим за минуту", ob_ip: "Я разрешил текущий адрес:", ob_q: "Это адрес VPN?", ob_yes: "Да, это VPN", ob_no: "Нет",
+    ob_t: "Привет! Настроим за минуту", ob_ip: "Разрешён текущий адрес:", ob_ip_pending: "Текущий адрес (программы ждут на паузе):", ob_q: "Это адрес VPN?", ob_yes: "Да, это VPN", ob_no: "Нет",
+    ob_geo_warn: "В этой стране ИИ-сервисы обычно заблокированы. Включите VPN перед подтверждением.",
     ob_yes_note: "Если ваш VPN меняет сервера внутри страны, разрешите всю страну, чтобы программы не вставали на паузу при смене адреса.",
     ob_country_ok: "Страна разрешена: {country}. Нажмите «Готово».",
     ob_ip_ok: "Адрес сохранён в разрешённых. Нажмите «Готово».",
@@ -53,7 +54,8 @@ const L = {
     exit_t: "Выход", kpp: "КПП", behind: "За воротами",
     allowed: "разрешено", not_allowed: "не разрешено", offline: "Нет интернета", checking: "Проверяю…", by_country: "Страна {cc} (IP скрыт)",
     v6_none: "IPv6 закрыт", v6_unverified: "IPv6 не проверен", v6: "IPv6", dns_ok: "DNS в той же стране", dns_leak: "DNS мимо VPN", others: "Другой IP у части сервисов",
-    route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", split_tag: "Раздельный / Smart DNS", direct_l: "Прямой",
+    route_ok: "ИИ через VPN", route_partial: "Маршруты ИИ частично", route_bad: "ИИ мимо VPN", direct_bad: "Терминал мимо прокси", pac_tag: "Автопрокси PAC: включите TUN", split_tag: "Раздельный / Smart DNS", direct_l: "Прямой",
+    direct_warning: "Прямой адрес не разрешён",
     smartdns_ip_changed: "Домашний IP сменился: обновите привязку в Smart DNS",
     ip_clean: "Провайдер (ISP)", ip_unknown: "Провайдер: нет данных", ip_dc: "Датацентр", ip_risk: "Риск бана", tz_warn: "Часовой пояс", tz_ok: "Часовой пояс ок",
     trust_pill: "Доверие {n}/100", trust_title: "Открыть полный анализ доверия IP для ИИ",
@@ -75,7 +77,8 @@ const L = {
     open: "Открыть панель →", checked: "Проверяю", trusted_t: "Сеть добавлена в доверенные",
   },
   en: {
-    ob_t: "Hi! A one-minute setup", ob_ip: "I've allowed the current address:", ob_q: "Is this your VPN's address?", ob_yes: "Yes, the VPN", ob_no: "No",
+    ob_t: "Hi! A one-minute setup", ob_ip: "Allowed current address:", ob_ip_pending: "Current address (apps wait paused):", ob_q: "Is this your VPN's address?", ob_yes: "Yes, the VPN", ob_no: "No",
+    ob_geo_warn: "AI services are commonly restricted in this country. Turn on your VPN before confirming.",
     ob_yes_note: "If your VPN switches servers within the country, allow the whole country so apps don't pause when the address changes.",
     ob_country_ok: "Country allowed: {country}. Press \"Done\".",
     ob_ip_ok: "Address saved as allowed. Press \"Done\".",
@@ -92,7 +95,8 @@ const L = {
     exit_t: "Exit", kpp: "Checkpoints", behind: "Behind the gate",
     allowed: "allowed", not_allowed: "not allowed", offline: "No internet", checking: "Checking…", by_country: "Country {cc} (IP hidden)",
     v6_none: "IPv6 is off", v6_unverified: "IPv6 unverified", v6: "IPv6", dns_ok: "DNS in the same country", dns_leak: "DNS bypasses the VPN", others: "Some services see another IP",
-    route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", split_tag: "Split / Smart DNS", direct_l: "Direct",
+    route_ok: "AI via VPN", route_partial: "AI routes partial", route_bad: "AI bypasses VPN", direct_bad: "Terminal bypasses proxy", pac_tag: "PAC auto-proxy: enable TUN", split_tag: "Split / Smart DNS", direct_l: "Direct",
+    direct_warning: "Direct address outside allowlist",
     smartdns_ip_changed: "Home IP changed: update Smart DNS IP binding",
     ip_clean: "ISP", ip_unknown: "ISP: no data", ip_dc: "Datacenter", ip_risk: "High risk", tz_warn: "Timezone", tz_ok: "Timezone aligned",
     trust_pill: "Trust {n}/100", trust_title: "Open full AI IP trust breakdown",
@@ -281,14 +285,20 @@ function triggerCheckAnim() {
 
 let obAnswer = "", obPing = false;
 
-// First start: confirm the auto-allowed IP is the VPN's, offer the running apps, ask about the count.
+const GEO_BLOCKED_AI = new Set(["RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU"]);
+
+// First start: confirm the current IP is the VPN's before unfreezing, offer the running apps.
 function onboardCard() {
   const o = S.onboarding;
   if (!o || !o.pending) return "";
   const ip = S.ip ? `<b>${esc(maskIP(S.ip))}</b>${S.country ? ` · ${country(S.country)}` : ""}` : esc(t("checking"));
+  const ipLabel = S.allowedNow ? t("ob_ip") : t("ob_ip_pending");
+  const geoBlocked = S.country?.code && GEO_BLOCKED_AI.has(S.country.code.toUpperCase());
+  const canConfirmYes = !!(S.ip && !S.offline);
   let q = "";
   if (obAnswer === "") {
-    q = `<div class="ob-q">${t("ob_q")}</div><div class="b"><button class="btn pri" data-do="ob_yes">${t("ob_yes")}</button><button class="btn" data-do="ob_no">${t("ob_no")}</button></div>`;
+    const warn = geoBlocked && !S.allowedNow ? `<div class="note" style="color:var(--warn)">${t("ob_geo_warn")}</div>` : "";
+    q = `${warn}<div class="ob-q">${t("ob_q")}</div><div class="b"><button class="btn pri" data-do="ob_yes" ${canConfirmYes ? "" : "disabled"}>${t("ob_yes")}</button><button class="btn" data-do="ob_no">${t("ob_no")}</button></div>`;
   } else if (obAnswer === "yes") {
     const hasCountry = S.country && (S.allow?.countries || []).some((c) => c.code === S.country.code);
     if (S.country && !hasCountry) {
@@ -308,7 +318,7 @@ function onboardCard() {
   }
   const sug = (o.suggest || []).map((a) => `<button class="sug" data-op="toggle_app" data-app="${esc(a.id)}"><span class="av" style="${avatar(a.name)}">${appGlyph(a, 16)}</span>${esc(a.name)} <span>+</span></button>`).join("");
   return `<div class="upd ob"><div class="h"><span class="v">${t("ob_t")}</span></div>
-    <div class="ob-ip">${t("ob_ip")} ${ip}</div>${q}
+    <div class="ob-ip">${ipLabel} ${ip}</div>${q}
     ${sug ? `<div class="ob-l">${t("ob_apps")}</div><div class="apps">${sug}</div>` : ""}
     <div class="b"><button class="btn ${obAnswer ? "pri" : ""}" data-do="ob_done" ${obAnswer ? "" : "disabled"}>${t("ob_done")}</button></div></div>`;
 }
@@ -395,6 +405,9 @@ function hero() {
     else if (okRts.length === rts.length) tags.push(`<span class="tag good">${t("route_ok")}</span>`);
     else if (okRts.length > 0) tags.push(`<span class="tag warn">${t("route_partial")} (${okRts.length}/${rts.length})</span>`);
   }
+  if (!S.paused && S.reason === "direct") tags.push(`<span class="tag warn">${t("direct_bad")}</span>`);
+  if (!S.paused && S.directWarning) tags.push(`<span class="tag warn">${t("direct_warning")}</span>`);
+  if (!S.paused && S.pac) tags.push(`<span class="tag warn wide">${t("pac_tag")}</span>`);
   if (!S.splitMode && S.dns && S.settings.dns_check !== "off") {
     if (S.dnsLeak) tags.push(`<span class="tag warn">${t("dns_leak")}</span>`);
     else if (S.dnsCountry && S.country) tags.push(`<span class="tag good">${t("dns_ok")}</span>`);
@@ -566,7 +579,14 @@ document.addEventListener("click", async (e) => {
     case "pause": pauseOpen = !pauseOpen; lastHTML = ""; render(); break;
     case "notes": notesOpen = !notesOpen; lastHTML = ""; render(); break;
     case "hideupd": hiddenUpdate = S.updateInfo.version; lastHTML = ""; render(); break;
-    case "ob_yes": obAnswer = "yes"; lastHTML = ""; render(); break;
+    case "ob_yes":
+      if (!S.allowedNow) {
+        if (!(await api("allow_current_ip"))) break;
+      }
+      obAnswer = "yes";
+      lastHTML = "";
+      render();
+      break;
     case "ob_no": obAnswer = "no"; await api("onboard_not_vpn"); lastHTML = ""; render(); break;
     case "ob_trust":
       if (await api("trust_network")) {

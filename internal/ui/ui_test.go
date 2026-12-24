@@ -28,7 +28,7 @@ func TestMessagesComplete(t *testing.T) {
 func TestEveryEventHasText(t *testing.T) {
 	for _, lang := range []string{"ru", "en"} {
 		Lang = lang
-		for k := guard.EvAutoAllowed; k <= guard.EvIntelWarn; k++ {
+		for k := guard.EvAutoAllowed; k <= guard.EvDirectWarn; k++ {
 			e := guard.Event{
 				At: time.Now(), Kind: k, IP: "1.2.3.4", Country: "NL",
 				Apps: []string{"Claude"}, Dur: 20 * time.Second, Notify: true,
@@ -44,6 +44,40 @@ func TestEveryEventHasText(t *testing.T) {
 		}
 	}
 	Lang = "ru"
+}
+
+func TestDirectLeakNoticesMentionDesktopPresets(t *testing.T) {
+	lang := Lang
+	defer func() { Lang = lang }()
+	for _, tc := range []struct{ lang, desktop, dur string }{
+		{"ru", "окна приложений", "20 с"},
+		{"en", "desktop apps", "20s"},
+	} {
+		Lang = tc.lang
+		for _, kind := range []guard.EventKind{guard.EvFrozen, guard.EvBlocked} {
+			_, body, ok := Notification(guard.Event{
+				Kind: kind, Reason: guard.DirectLeak, DirectIP: "95.24.1.1", Dur: 20 * time.Second, Notify: true,
+			})
+			if !ok || !strings.Contains(body, tc.desktop) || !strings.Contains(body, "95.24.1.1") {
+				t.Fatalf("%s: incomplete notice: %q", tc.lang, body)
+			}
+			wantDur := kind == guard.EvFrozen
+			if strings.Contains(body, tc.dur) != wantDur {
+				t.Fatalf("%s kind=%v: expected duration %q present=%v in %q", tc.lang, kind, tc.dur, wantDur, body)
+			}
+			for _, app := range []string{"Claude", "Codex", "Kimi"} {
+				if !strings.Contains(body, app) {
+					t.Errorf("%s: missing %s in %q", tc.lang, app, body)
+				}
+			}
+		}
+		_, warnBody, ok := Notification(guard.Event{
+			Kind: guard.EvDirectWarn, Reason: guard.DirectLeak, DirectIP: "95.24.1.1", Dur: 20 * time.Second, Notify: true,
+		})
+		if !ok || !strings.Contains(warnBody, "95.24.1.1") || strings.Contains(warnBody, tc.dur) {
+			t.Fatalf("%s: EvDirectWarn must include direct IP without close countdown: %q", tc.lang, warnBody)
+		}
+	}
 }
 
 func TestNoDashesInMessagesAndConfigTemplates(t *testing.T) {
@@ -110,6 +144,10 @@ func TestStatusLine(t *testing.T) {
 	sIntel := guard.Snapshot{Status: guard.Suspect, Reason: guard.IntelRisk, Config: cfgNC}
 	if got := StatusLine(sIntel); got != "Риск IP или часового пояса: на паузе (без закрытия)" {
 		t.Errorf("intel: %q", got)
+	}
+	sDirect := guard.Snapshot{Status: guard.Suspect, Reason: guard.DirectLeak, Config: cfgNC}
+	if got := StatusLine(sDirect); got != "Терминал идёт мимо прокси VPN: на паузе (без закрытия)" {
+		t.Errorf("direct: %q", got)
 	}
 	resumedLine := EventLine(guard.Event{At: time.Now(), Kind: guard.EvResumed, Apps: []string{"Claude"}})
 	if !strings.Contains(resumedLine, "Снова работает: Claude") {

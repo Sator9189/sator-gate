@@ -209,6 +209,11 @@ func Render(c *Config) string {
 	fmt.Fprintf(&b, "agent_alerts: %t\n\n", c.AgentAlerts)
 	fmt.Fprintf(&b, "web_sets:%s\n\n", list(c.WebSets))
 	fmt.Fprintf(&b, "%s\ndns_check: %s\n\n", t.dns, c.DNSCheck)
+	directComment := "# Direct egress with a system proxy: block (pause apps), warn (notify), off (skip the check)."
+	if lang == "ru" {
+		directComment = "# Прямой выход при системном прокси: block (заморозить), warn (предупредить), off (не проверять)."
+	}
+	fmt.Fprintf(&b, "%s\ndirect_check: %s\n\n", directComment, c.DirectCheck)
 	fmt.Fprintf(&b, "%s\nipv6_services:%s\n\n", t.services6, list(c.IPv6Services))
 	fmt.Fprintf(&b, "tray_interface: %s\n\n", c.TrayInterface)
 	fmt.Fprintf(&b, "%s\nmenubar: %s\n\n", t.menubar, c.MenuBar)

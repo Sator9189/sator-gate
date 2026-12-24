@@ -70,6 +70,49 @@ func TestParseWinProxy(t *testing.T) {
 	}
 }
 
+func TestParseScutilAndWinProxyPAC(t *testing.T) {
+	pacOnly := `<dictionary> {
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://127.0.0.1:7890/pac
+}`
+	info := parseScutilInfo(pacOnly)
+	if info.URL != nil || info.PAC != "http://127.0.0.1:7890/pac" || !info.Active() {
+		t.Fatalf("expected PAC URL without static proxy, got %+v", info)
+	}
+
+	inlinePAC := `<dictionary> {
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigJavaScript : function FindProxyForURL(u, h) { return "DIRECT"; }
+}`
+	if got := parseScutilInfo(inlinePAC); got.PAC != "inline" {
+		t.Fatalf("expected inline PAC marker, got %+v", got)
+	}
+
+	wpad := `<dictionary> {
+  ProxyAutoDiscoveryEnable : 1
+}`
+	if got := parseScutilInfo(wpad); got.PAC != "wpad" {
+		t.Fatalf("expected wpad marker, got %+v", got)
+	}
+
+	both := `<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : https://corp.example/proxy.pac
+}`
+	gotBoth := parseScutilInfo(both)
+	if gotBoth.URL == nil || gotBoth.URL.String() != "http://127.0.0.1:7890" || gotBoth.PAC != "https://corp.example/proxy.pac" {
+		t.Fatalf("expected both static proxy and PAC, got %+v", gotBoth)
+	}
+
+	winPAC := parseWinProxyInfo(false, "127.0.0.1:7890", "http://127.0.0.1:10809/pac?t=1")
+	if winPAC.URL != nil || winPAC.PAC != "http://127.0.0.1:10809/pac?t=1" || !winPAC.Active() {
+		t.Fatalf("expected Windows PAC with disabled static proxy, got %+v", winPAC)
+	}
+}
+
 func TestPublicIPDetectsLateDisagreement(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "<html>nope") }))
 	defer bad.Close()

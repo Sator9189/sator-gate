@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.3.3}"
+VERSION="${VERSION:-0.3.4}"
 VERSION="${VERSION#v}"
 APP="dist/SATOR Gate.app"
 rm -rf "$APP" dist/SATOR-Gate-macos.zip build/mac build/icons

@@ -12,6 +12,42 @@ import (
 	"github.com/sator/sator-gate/internal/procs"
 )
 
+func TestCheckLeaksHonorsDirectCheck(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		split bool
+		probe bool
+	}{
+		{"block", false, true},
+		{"warn", false, true},
+		{"off", false, false},
+		{"off", true, true},
+	} {
+		cfg := config.Default()
+		cfg.DirectCheck, cfg.SplitMode, cfg.CheckIPv6, cfg.IPIntelCheck = tc.mode, tc.split, false, false
+		directCalled := false
+		report := checkLeaksWith(context.Background(), cfg, leakDeps{
+			proxyInfo: func() netwatch.ProxyInfo {
+				return netwatch.ProxyInfo{URL: &url.URL{Scheme: "http", Host: "127.0.0.1:7890"}, PAC: "wpad"}
+			},
+			eachService: func(_ context.Context, _ []string, _ time.Duration, _, direct bool) []netwatch.Answer {
+				if direct {
+					directCalled = true
+					return []netwatch.Answer{{IP: "95.24.1.1"}}
+				}
+				return []netwatch.Answer{{IP: "64.137.54.87"}}
+			},
+			checkRoutes: func(context.Context, []netwatch.RouteTarget, time.Duration) []netwatch.RouteCheck { return nil },
+			dnsResolver: func(context.Context) string { return "" },
+			country:     func(context.Context, string, time.Duration) string { return "" },
+		})
+		if directCalled != tc.probe || (len(report.Direct) > 0) != tc.probe ||
+			report.PAC != "wpad" || report.Proxy == "" || report.DirectCheck != tc.mode {
+			t.Fatalf("direct_check=%s split=%v called=%v: %+v", tc.mode, tc.split, directCalled, report)
+		}
+	}
+}
+
 func TestCheckLeaksSplitModeRouteMapAndDNS(t *testing.T) {
 	cfg := config.Default()
 	cfg.SplitMode = true

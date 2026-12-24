@@ -61,7 +61,7 @@ func (o *onboarding) finish() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pending = false
-	_ = os.WriteFile(onboardPath(), []byte(time.Now().Format(time.RFC3339)), 0o644)
+	_ = os.WriteFile(onboardPath(), []byte(time.Now().Format(time.RFC3339)), 0o600)
 }
 
 // suggest lists running apps from the presets that aren't protected yet.

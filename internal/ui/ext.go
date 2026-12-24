@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sator/sator-gate/internal/app"
+	"github.com/sator/sator-gate/internal/guard"
 )
 
 // ExtPort is where the SATOR Gate browser extension asks whether AI tabs must
@@ -67,6 +68,9 @@ func (s *Server) extState(w http.ResponseWriter, _ *http.Request) {
 		for _, g := range snap.Groups {
 			if g.Key == "" {
 				st, reason = [...]string{"starting", "ok", "frozen", "blocked"}[g.Status], g.Reason
+				if g.DirectOnly {
+					st, reason = "ok", guard.NoReason
+				}
 			}
 		}
 	}

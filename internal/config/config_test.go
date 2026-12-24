@@ -3,9 +3,32 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestDirectCheckDefaultsAndRoundTrip(t *testing.T) {
+	for goos, want := range map[string]string{"linux": "off", "darwin": "block", "windows": "block"} {
+		if got := defaultDirectCheck(goos); got != want {
+			t.Errorf("%s direct_check default = %q, want %q", goos, got, want)
+		}
+	}
+	legacy, err := Parse([]byte("apps: [claude]\n"))
+	if err != nil || legacy.DirectCheck != defaultDirectCheck(runtime.GOOS) {
+		t.Fatalf("legacy config: cfg=%+v err=%v", legacy, err)
+	}
+	for _, mode := range []string{"block", "warn", "off"} {
+		c, err := Parse([]byte("direct_check: " + mode + "\n"))
+		if err != nil || c.DirectCheck != mode {
+			t.Fatalf("parse %q: cfg=%+v err=%v", mode, c, err)
+		}
+		saved, err := Parse([]byte(Render(c)))
+		if err != nil || saved.DirectCheck != mode {
+			t.Fatalf("round trip %q: cfg=%+v err=%v", mode, saved, err)
+		}
+	}
+}
 
 func TestRenderParseRoundTrip(t *testing.T) {
 	for _, lang := range []string{"ru", "en"} {

@@ -507,3 +507,126 @@ func TestServerExportMobileConfigAndDirectIPChangedState(t *testing.T) {
 		t.Fatalf("export_vps_kit legacy fallback failed: status=%d resp=%+v", rVPSLegacy.StatusCode, mVPSLegacy)
 	}
 }
+
+func TestExtStateUnderSystemProxyDirectLeakAndPAC(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
+	cfg := config.Default()
+	cfg.Apps = []string{"claude"}
+	cfg.RouteCheck = false
+	cfg.DirectCheck = "block"
+	cfg.Allow.IPs = []string{"64.137.54.87"}
+	cfg.AllowInitialized = true
+
+	fp := "x"
+	g := guard.New(cfg, guard.Deps{
+		Fingerprint: func() string { return fp },
+		StartProbe:  func(uint64, *config.Config) {},
+		Procs:       noProcs{},
+		SaveConfig:  func(*config.Config) error { return nil },
+	})
+	now := time.Now()
+	g.Step(now)
+	// Static proxy is NL (allowed), direct path is RU (not allowed): terminal freezes, Chrome extension stays unpaused.
+	g.HandleProbe(now, guard.ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		DirectIP: "95.24.1.1", DirectCountry: "RU",
+	})
+
+	s := &Server{G: g, Stats: app.LoadStats(), Version: "0.3.4"}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://127.0.0.1:47843/ext/v1/state", nil)
+	s.extState(rec, req)
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["pause"] != false || m["status"] != "ok" {
+		t.Fatalf("expected Chrome extension to stay unpaused under valid static proxy, got %+v", m)
+	}
+	fp = "new network"
+	g.Step(now.Add(time.Second))
+	networkRec := httptest.NewRecorder()
+	s.extState(networkRec, req)
+	var networkState map[string]any
+	if err := json.Unmarshal(networkRec.Body.Bytes(), &networkState); err != nil {
+		t.Fatal(err)
+	}
+	if networkState["pause"] != true || networkState["status"] != "frozen" {
+		t.Fatalf("extension must pause tabs during the first check on a new network: %+v", networkState)
+	}
+
+	// When PAC is also active alongside unallowed direct IP, browser traffic may be routed DIRECT -> extension pauses.
+	g.HandleProbe(now.Add(2*time.Second), guard.ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		PAC:      "http://127.0.0.1:7890/pac",
+		DirectIP: "95.24.1.1", DirectCountry: "RU",
+	})
+	rec2 := httptest.NewRecorder()
+	s.extState(rec2, req)
+	var m2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &m2); err != nil {
+		t.Fatal(err)
+	}
+	if m2["pause"] != true {
+		t.Fatalf("expected Chrome extension to pause when PAC + unallowed direct IP are active, got %+v", m2)
+	}
+	if err := g.Update(now.Add(3*time.Second), func(c *config.Config) { c.CheckIPv6 = !c.CheckIPv6 }); err != nil {
+		t.Fatal(err)
+	}
+	if snap := g.Snapshot(now.Add(3 * time.Second)); snap.PAC != "" {
+		t.Fatal("expected a cleared PAC measurement")
+	}
+	rec3 := httptest.NewRecorder()
+	s.extState(rec3, req)
+	var m3 map[string]any
+	if err := json.Unmarshal(rec3.Body.Bytes(), &m3); err != nil {
+		t.Fatal(err)
+	}
+	if m3["pause"] != true {
+		t.Fatalf("extension must preserve the full freeze while PAC is being rechecked: %+v", m3)
+	}
+}
+
+func TestDirectCheckRoundTripsThroughPanelSettings(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
+	cfg := config.Default()
+	cfg.RouteCheck = false
+	cfg.Allow.IPs = []string{"64.137.54.87"}
+	cfg.AllowInitialized = true
+	g := guard.New(cfg, guard.Deps{
+		Fingerprint: func() string { return "x" },
+		StartProbe:  func(uint64, *config.Config) {},
+		Procs:       noProcs{},
+	})
+	s := &Server{G: g, Stats: app.LoadStats(), Procs: noProcs{}, first: &onboarding{}, news: &whatsNew{}}
+	now := time.Now()
+	states := []struct {
+		mode, status string
+		warning      bool
+	}{{"warn", "ok", true}, {"off", "ok", false}, {"block", "frozen", false}}
+	for _, want := range states {
+		if err := s.settings(now, json.RawMessage(`{"direct_check":"`+want.mode+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		g.HandleProbe(now, guard.ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2,
+			Proxy: "http://127.0.0.1:7890", DirectIP: "95.24.1.1", DirectCountry: "RU"})
+		rec := httptest.NewRecorder()
+		s.state(rec, httptest.NewRequest("GET", "/api/state", nil))
+		var got struct {
+			Status        string
+			DirectWarning bool
+			Settings      map[string]any
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Settings["direct_check"] != want.mode || got.Status != want.status || got.DirectWarning != want.warning {
+			t.Fatalf("expected %+v, got %+v", want, got)
+		}
+	}
+	if err := s.settings(now, json.RawMessage(`{"direct_check":"unexpected"}`)); err == nil {
+		t.Fatal("panel accepted an unsupported direct_check value")
+	}
+}

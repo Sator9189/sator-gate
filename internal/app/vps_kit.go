@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
 
 //go:embed vps_domains.json
@@ -1838,6 +1840,25 @@ func SaveVPSKit(opts VPSKitOptions, dir string) (string, int, error) {
 	return filepath.Join(dir, "sator-smart-dns-vps.zip"), count, nil
 }
 
+var exportFileMu sync.Mutex
+
+func renameExportFile(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	// On Windows, replacing an existing destination file can transiently return
+	// ERROR_ACCESS_DENIED when Defender or a reader briefly holds the target handle.
+	for attempt := 1; attempt <= 5 && errors.Is(err, os.ErrPermission); attempt++ {
+		time.Sleep(time.Duration(attempt*10) * time.Millisecond)
+		err = os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
 func writeExportFileAtomic(dir, filename string, data []byte) error {
 	if strings.TrimSpace(dir) == "" {
 		dir = DefaultProfileExportDir()
@@ -1868,7 +1889,10 @@ func writeExportFileAtomic(dir, filename string, data []byte) error {
 		return err
 	}
 	path := filepath.Join(dir, filename)
-	if err := os.Rename(tmpName, path); err != nil {
+	exportFileMu.Lock()
+	err = renameExportFile(tmpName, path)
+	exportFileMu.Unlock()
+	if err != nil {
 		return err
 	}
 	cleanup = false

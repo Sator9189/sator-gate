@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -69,7 +70,7 @@ type Config struct {
 	Allow            Allow       `yaml:"allow"`
 	AllowInitialized bool        `yaml:"allow_initialized"`
 	RuleSet          string      `yaml:"rule_set"`
-	RuleSets   []RuleSet   `yaml:"rule_sets"`
+	RuleSets         []RuleSet   `yaml:"rule_sets"`
 	// AppRules gives an app its own allow-list instead of the shared one.
 	// The key is a preset id (cursor) or a custom app's name.
 	AppRules        map[string]Allow `yaml:"app_rules"`
@@ -82,9 +83,9 @@ type Config struct {
 	NeverClose            bool     `yaml:"never_close"`
 	CheckInterval         Duration `yaml:"check_interval"`
 
-	GeoServices    []string `yaml:"geo_services"`
-	IPServices     []string `yaml:"ip_services"`
-	MinAgree       int      `yaml:"min_agree"`
+	GeoServices     []string `yaml:"geo_services"`
+	IPServices      []string `yaml:"ip_services"`
+	MinAgree        int      `yaml:"min_agree"`
 	CheckIPv6       bool     `yaml:"check_ipv6"`
 	RouteCheck      bool     `yaml:"route_check"`
 	SplitMode       bool     `yaml:"split_mode"`
@@ -94,6 +95,7 @@ type Config struct {
 	AgentAlerts     bool     `yaml:"agent_alerts"`
 	WebSets         []string `yaml:"web_sets"`
 	DNSCheck        string   `yaml:"dns_check"`
+	DirectCheck     string   `yaml:"direct_check"`
 	IPv6Services    []string `yaml:"ipv6_services"`
 	TrayInterface   string   `yaml:"tray_interface"`
 	MenuBar         string   `yaml:"menubar"`
@@ -127,6 +129,13 @@ var DefaultIPv6Services = []string{
 	"https://v6.ident.me",
 }
 
+func defaultDirectCheck(goos string) string {
+	if goos == "linux" {
+		return "off"
+	}
+	return "block"
+}
+
 func Default() *Config {
 	return &Config{
 		Apps:                  []string{"claude"},
@@ -148,6 +157,7 @@ func Default() *Config {
 		AgentAlerts:           true,
 		WebSets:               []string{"ai"},
 		DNSCheck:              "warn",
+		DirectCheck:           defaultDirectCheck(runtime.GOOS),
 		IPv6Services:          append([]string(nil), DefaultIPv6Services...),
 		TrayInterface:         "window",
 		MenuBar:               "country", // "ip" is ~160 px and hides behind the MacBook notch
@@ -242,6 +252,11 @@ func (c *Config) normalize() error {
 	case "warn", "block", "off":
 	default:
 		c.DNSCheck = "warn"
+	}
+	switch c.DirectCheck {
+	case "block", "warn", "off":
+	default:
+		c.DirectCheck = defaultDirectCheck(runtime.GOOS)
 	}
 	switch c.IPIntelMode {
 	case "info", "warn", "block":

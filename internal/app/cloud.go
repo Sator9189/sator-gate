@@ -46,8 +46,18 @@ type Telegram struct {
 	apiURL       string
 	queue        chan tgMsg
 	pollInterval time.Duration
+	now          func() time.Time
 	lastErr      string
 	lastSent     time.Time
+}
+
+const maxActionPollGap = 45 * time.Second
+
+func (t *Telegram) nowTime() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
 }
 
 // Status returns the last safe delivery error and last successful delivery time.
@@ -363,11 +373,15 @@ func (t *Telegram) DetectChatID(ctx context.Context, botToken string) (chatID st
 	return "", "", errors.New("Напишите /start своему боту в Telegram и нажмите кнопку ещё раз")
 }
 
-func (t *Telegram) answerCallback(ctx context.Context, base, token, callbackID string) {
+func (t *Telegram) answerCallback(ctx context.Context, base, token, callbackID, text string) {
 	if callbackID == "" {
 		return
 	}
-	payload, _ := json.Marshal(map[string]string{"callback_query_id": callbackID})
+	answer := map[string]string{"callback_query_id": callbackID}
+	if text != "" {
+		answer["text"] = text
+	}
+	payload, _ := json.Marshal(answer)
 	endpoint := fmt.Sprintf("%s/bot%s/answerCallbackQuery", base, token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -383,17 +397,30 @@ func (t *Telegram) answerCallback(ctx context.Context, base, token, callbackID s
 
 // PollActions polls getUpdates every 4 seconds when linked and enabled, handling
 // only sator:check and sator:pause15 callbacks strictly from the configured ChatID.
+// Pre-existing callbacks accumulated while SATOR Gate was closed, while buttons were
+// disabled, or across a Mac sleep / long offline gap are acknowledged and skipped.
 func (t *Telegram) PollActions(ctx context.Context, enabled func() bool, handle func(cmd string)) {
 	interval := t.pollInterval
 	if interval <= 0 {
 		interval = 4 * time.Second
 	}
-	var offset int64
-	var lastToken string
+	var (
+		offset       int64
+		lastToken    string
+		seeded       bool
+		wasEnabled   bool
+		lastPollWall time.Time
+	)
 
 	pollOnce := func() {
 		if ctx.Err() != nil || enabled == nil || !enabled() {
+			wasEnabled = false
 			return
+		}
+		if !wasEnabled {
+			wasEnabled = true
+			seeded = false
+			lastPollWall = time.Time{}
 		}
 		t.mu.Lock()
 		token := strings.TrimSpace(t.BotToken)
@@ -409,6 +436,8 @@ func (t *Telegram) PollActions(ctx context.Context, enabled func() bool, handle 
 		if token != lastToken {
 			lastToken = token
 			offset = 0
+			seeded = false
+			lastPollWall = time.Time{}
 		}
 		q := "timeout=2&allowed_updates=%5B%22callback_query%22%5D"
 		if offset > 0 {
@@ -437,6 +466,11 @@ func (t *Telegram) PollActions(ctx context.Context, enabled func() bool, handle 
 		if json.Unmarshal(raw, &parsed) != nil || !parsed.OK {
 			return
 		}
+		nowWall := t.nowTime().Round(0)
+		skipStale := !seeded || (!lastPollWall.IsZero() && nowWall.Sub(lastPollWall) > maxActionPollGap)
+		seeded = true
+		lastPollWall = nowWall
+
 		for _, u := range parsed.Result {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
@@ -458,7 +492,16 @@ func (t *Telegram) PollActions(ctx context.Context, enabled func() bool, handle 
 			default:
 				continue
 			}
-			t.answerCallback(reqCtx, base, token, cb.ID)
+			if skipStale {
+				text := "Нажатие устарело, повторите"
+				if t.lang() == "en" {
+					text = "This button press expired. Please try again"
+				}
+				t.answerCallback(reqCtx, base, token, cb.ID, text)
+				Logf("telegram: skipped queued callback %q after startup or sleep", cmd)
+				continue
+			}
+			t.answerCallback(reqCtx, base, token, cb.ID, "")
 			if handle != nil {
 				handle(cmd)
 			}

@@ -63,6 +63,8 @@ globalThis.__panel = {
   evalRouteInState,
   routeMapCard,
   leakFindings,
+  globalBanners,
+  settings,
   overview,
   allowNowCard,
   ruleEditor,
@@ -118,6 +120,7 @@ function loadPopVM() {
 globalThis.__pop = {
   setS: (next) => { S = next; },
   hero,
+  onboardCard,
 };
 `,
     ctx,
@@ -290,6 +293,129 @@ test("panel and tray distinguish live Google route from unreachable fallback ser
   const rm2 = p.routeMapCard(null);
   assert.ok(rm2.includes("Частично: 1/3"));
   assert.ok(rm2.includes("Страна DE (IP скрыт)"));
+});
+
+test("panel and tray surface PAC warnings, terminal proxy bypass, and paused first-run onboarding", () => {
+  const p = loadPanelVM();
+  const pop = loadPopVM();
+
+  const proxyBypassState = {
+    lang: "ru",
+    goos: "darwin",
+    version: "0.3.4",
+    status: "frozen",
+    reason: "direct",
+    reasonText: "терминал идёт мимо прокси VPN",
+    allowedNow: true,
+    splitMode: false,
+    offline: false,
+    paused: false,
+    graceLeft: 15,
+    ip: "64.137.54.87",
+    country: { code: "NL", name: "Нидерланды", flag: "🇳🇱" },
+    directIp: "95.165.12.44",
+    directCountry: { code: "RU", name: "Россия", flag: "🇷🇺" },
+    proxy: "http://127.0.0.1:7890",
+    pac: "http://127.0.0.1:7890/pac",
+    allow: { ips: ["64.137.54.87"], countries: [] },
+    settings: { check_interval: 60, grace: 15, route_check: false, check_ipv6: false, ip_intel_check: false, never_close: true },
+    stats: { days: [{ date: "2026-12-23", saves: 0, freezes: 1, blocks: 0, frozen_seconds: 5 }] },
+    apps: [
+      { id: "claude", name: "Claude", enabled: true, running: true, status: "frozen", rule: null },
+      { id: "chrome", name: "Google Chrome", browser: true, enabled: true, running: true, status: "ok", rule: null },
+    ],
+    routes: [],
+  };
+
+  p.setS(proxyBypassState);
+  pop.setS(proxyBypassState);
+
+  const banners = p.globalBanners();
+  assert.ok(banners.includes("Включён автопрокси PAC:"));
+  assert.ok(banners.includes("http://127.0.0.1:7890/pac"));
+
+  const ov = p.overview();
+  assert.ok(ov.includes("терминал мимо прокси"));
+
+  const pacFindings = p.leakFindings({
+    splitMode: false,
+    proxy: "",
+    pac: "http://127.0.0.1:7890/pac",
+    v4: [{ ip: "95.165.12.44", country: "RU", allowed: false }],
+    v6off: true,
+  });
+  const directFinding = pacFindings.find((f) => f[1] === "Программы без прокси");
+  assert.ok(directFinding);
+  assert.equal(directFinding[0], "warn");
+  assert.ok(directFinding[2].includes("PAC"));
+
+  const popHero = pop.hero();
+  assert.ok(popHero.includes("Терминал мимо прокси"));
+  assert.ok(popHero.includes("Автопрокси PAC: включите TUN"));
+
+  pop.setS({
+    ...proxyBypassState,
+    pac: "",
+    proxy: "",
+    reason: "ip",
+    allowedNow: false,
+    ip: "95.165.12.44",
+    country: { code: "RU", name: "Россия", flag: "🇷🇺" },
+    onboarding: { pending: true, suggest: [{ id: "codex", name: "Codex" }] },
+  });
+  const ob = pop.onboardCard();
+  assert.ok(ob.includes("Текущий адрес (программы ждут на паузе):"));
+  assert.ok(ob.includes("В этой стране ИИ-сервисы обычно заблокированы"));
+});
+
+test("route map leaves the country unknown for a known direct IP", () => {
+  const panel = loadPanelVM();
+  panel.setS({
+    lang: "ru",
+    ip: "64.137.54.87",
+    country: { code: "NL", name: "Нидерланды" },
+    proxy: "http://127.0.0.1:7890",
+    directIp: "95.24.1.1",
+    directCountry: null,
+  });
+  const map = panel.routeMapCard(null);
+  assert.match(map, /95\.24\.1\.1/);
+  assert.match(map, /class="rm-cc">\?<\/div>/);
+  assert.doesNotMatch(map, /Нидерланды/);
+});
+
+test("direct check modes render in settings, deep check and tray", () => {
+  const panel = loadPanelVM();
+  const pop = loadPopVM();
+  const state = {
+    lang: "en",
+    status: "ok",
+    directWarning: true,
+    settings: { direct_check: "warn", check_interval: 5, min_agree: 2 },
+    apps: [],
+  };
+  panel.setS(state);
+  pop.setS(state);
+  const select = panel.settings().match(/<select data-sel="direct_check"[^>]*>(.*?)<\/select>/s);
+  assert.ok(select);
+  assert.match(select[1], /value="block"/);
+  assert.match(select[1], /value="warn" selected/);
+  assert.match(select[1], /value="off"/);
+  assert.match(panel.globalBanners(), /outside the allowlist/);
+  assert.match(pop.hero(), /Direct address outside allowlist/);
+
+  const report = {
+    proxy: "127.0.0.1:7890",
+    v4: [{ ip: "64.137.54.87", country: "NL", allowed: true }],
+    direct: [{ ip: "95.24.1.1", country: "RU", allowed: false }],
+    v6off: true,
+  };
+  const directFinding = (directCheck) => panel.leakFindings({ ...report, directCheck })
+    .find((finding) => finding[1] === "Programs without the proxy");
+  assert.equal(directFinding("block")[0], "bad");
+  assert.equal(directFinding("warn")[0], "warn");
+  assert.equal(directFinding("off")[0], "info");
+  assert.match(directFinding("off")[2], /turned off/);
 });
 
 test("panel and tray sources contain zero forbidden long or en dashes", () => {

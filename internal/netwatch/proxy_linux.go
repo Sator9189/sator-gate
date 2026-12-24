@@ -6,8 +6,12 @@ import (
 )
 
 // On Linux there is no single system proxy; the usual environment variables are honoured.
-func SystemProxy() *url.URL {
+func SystemProxyInfo() ProxyInfo {
 	req, _ := http.NewRequest("GET", "https://api.ipify.org", nil)
 	u, _ := http.ProxyFromEnvironment(req)
-	return u
+	return ProxyInfo{URL: u}
+}
+
+func SystemProxy() *url.URL {
+	return SystemProxyInfo().URL
 }

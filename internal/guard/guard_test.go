@@ -2,6 +2,7 @@ package guard
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -779,8 +780,8 @@ func TestSplitModeAllowsDirectHomeIPAndGuardsAIRoutes(t *testing.T) {
 func TestRejectedIPDoesNotAutoAllowAgain(t *testing.T) {
 	h := newHarness(t)
 	h.step(0)
-	h.probe("95.24.1.1", "RU")
-	h.want(OK) // first run auto-allowed
+	h.probe("82.10.20.30", "DE")
+	h.want(OK) // non-blocked jurisdiction auto-allowed when no GUI onboarding wait is wired
 
 	// User clicks "No, not VPN": clears allow list and marks initialized.
 	if err := h.g.Update(h.now, func(c *config.Config) {
@@ -791,12 +792,12 @@ func TestRejectedIPDoesNotAutoAllowAgain(t *testing.T) {
 	}
 	h.want(Suspect)
 
-	// Next probe with the same home IP must NOT re-allow it.
+	// Next probe with the same IP must NOT re-allow it.
 	h.step(2 * time.Second)
-	h.probe("95.24.1.1", "RU")
+	h.probe("82.10.20.30", "DE")
 	h.want(Suspect)
 	if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() {
-		t.Fatal("rejected home IP was auto-allowed again")
+		t.Fatal("rejected IP was auto-allowed again")
 	}
 }
 
@@ -1831,5 +1832,564 @@ func TestNetChangedToOfflineUnfreezesWhenBlockWhenOfflineFalse(t *testing.T) {
 	h.g.Pause(h.now, 15*time.Minute)
 	if h.p.frozen[claude.PID] {
 		t.Fatal("expected Pause to immediately resume frozen app")
+	}
+}
+
+func TestExitPauseFreezesImmediatelyBeforeProbeCompletes(t *testing.T) {
+	// 1. Timer expiration when cached IP from before pause was allowed (may be stale):
+	// apps must freeze immediately on pause end before the new probe returns.
+	h := newHarness(t, "64.137.54.87")
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(OK)
+
+	h.g.Pause(h.now, 15*time.Minute)
+	h.want(OK)
+	probesBefore := h.probes
+	h.step(15*time.Minute + time.Second)
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected claude to freeze immediately when pause timer expires before probe finishes")
+	}
+	if h.probes <= probesBefore {
+		t.Fatal("expected immediate probe after pause expires")
+	}
+	// VPN dropped silently while paused: app remained frozen with zero leak window.
+	h.probe("95.24.1.1", "RU")
+	h.want(Suspect)
+	if s := h.g.Snapshot(h.now); s.Reason != IPNotAllowed || !h.p.frozen[claude.PID] {
+		t.Fatalf("expected IPNotAllowed after probe, got reason=%v frozen=%v", s.Reason, h.p.frozen[claude.PID])
+	}
+
+	// 2. Manual Unpause when a foreign IP was already observed during pause:
+	// must freeze immediately with IPNotAllowed and trigger a fresh probe right away.
+	h.g.Pause(h.now, 15*time.Minute)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("expected claude unfrozen during second pause")
+	}
+	h.probe("95.24.1.1", "RU")
+	h.want(OK) // still paused
+	probesBefore = h.probes
+	h.g.Unpause(h.now)
+	h.want(Suspect)
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected manual Unpause to freeze claude immediately")
+	}
+	if s := h.g.Snapshot(h.now); s.Reason != IPNotAllowed {
+		t.Fatalf("expected immediate IPNotAllowed on manual Unpause, got %v", s.Reason)
+	}
+	if h.probes <= probesBefore {
+		t.Fatal("expected manual Unpause to start a fresh probe immediately")
+	}
+}
+
+func TestPauseStripsMonotonicClockForSleepSafety(t *testing.T) {
+	h := newHarness(t, "64.137.54.87")
+	realNow := time.Now() // carries monotonic reading ("m=+...")
+	h.g.Pause(realNow, 15*time.Minute)
+	snap := h.g.Snapshot(realNow)
+	if !snap.Paused() {
+		t.Fatal("expected guard to be paused")
+	}
+	if strings.Contains(snap.PausedUntil.String(), "m=") {
+		t.Fatalf("PausedUntil retained Go monotonic clock reading across sleep: %s", snap.PausedUntil.String())
+	}
+	// Simulate wall clock advancing 8 hours overnight: pause must end immediately on first step.
+	wakeWall := realNow.Round(0).Add(8 * time.Hour)
+	h.g.Step(wakeWall)
+	if h.g.Snapshot(wakeWall).Paused() {
+		t.Fatal("pause remained active after 8h wall-clock sleep")
+	}
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("expected app to be frozen on wake after pause expired during sleep")
+	}
+}
+
+func TestSystemProxyDirectLeakFreezesTerminalAppsOnly(t *testing.T) {
+	chromeProc := procs.Proc{PID: 300, Name: "chrome", Path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+	h := newHarness(t, "64.137.54.87")
+	h.p = newFakeProcs(claude, chromeProc, other)
+	h.g.d.Procs = h.p
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "chrome"}
+	c.RouteCheck = false
+	c.DirectCheck = "block"
+	h.g.SetConfig(h.now, c)
+
+	h.step(0)
+	// VPN runs as a system proxy (NL allowed), while direct traffic exits from RU.
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		DirectIP: "95.24.1.1", DirectCountry: "RU",
+	})
+	snap := h.g.Snapshot(h.now)
+	if snap.Status != Suspect || snap.Reason != DirectLeak {
+		t.Fatalf("expected overall Suspect/DirectLeak, got status=%v reason=%v", snap.Status, snap.Reason)
+	}
+	if !h.p.frozen[claude.PID] {
+		t.Fatal("terminal app claude must be frozen when direct IP bypasses system proxy")
+	}
+	if h.p.frozen[chromeProc.PID] {
+		t.Fatal("browser chrome uses system proxy and must remain unfrozen")
+	}
+	if snap.FrozenApps["chrome"] || !snap.FrozenApps["claude"] {
+		t.Fatalf("expected FrozenApps to contain only claude, got %+v", snap.FrozenApps)
+	}
+	if !snap.AllowedNow {
+		t.Fatal("expected AllowedNow=true for allowed proxy IP so UI does not prompt to re-allow it")
+	}
+
+	// User turns on TUN mode in VPN client: direct path now exits via NL too -> claude resumes.
+	h.step(2 * time.Second)
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		DirectIP: "64.137.54.87", DirectCountry: "NL",
+	})
+	h.want(OK)
+	if h.p.frozen[claude.PID] || h.p.frozen[chromeProc.PID] {
+		t.Fatal("both claude and chrome must run once TUN covers direct traffic")
+	}
+}
+
+func TestPACWarnsAndBlocksCombinedProxyDirectBypass(t *testing.T) {
+	chromeProc := procs.Proc{PID: 300, Name: "chrome", Path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+	h := newHarness(t, "64.137.54.87")
+	h.p = newFakeProcs(claude, chromeProc)
+	h.g.d.Procs = h.p
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "chrome"}
+	c.RouteCheck = false
+	c.DirectCheck = "block"
+	h.g.SetConfig(h.now, c)
+
+	h.step(0)
+	// Both static proxy and PAC active while direct IP is RU: browsers evaluate PAC first and may go DIRECT.
+	h.probeFull(ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		PAC:      "http://127.0.0.1:7890/pac",
+		DirectIP: "95.24.1.1", DirectCountry: "RU",
+	})
+	if !h.had(EvPACWarn) {
+		t.Fatal("expected EvPACWarn when PAC is active")
+	}
+	if !h.p.frozen[claude.PID] || !h.p.frozen[chromeProc.PID] {
+		t.Fatalf("expected both claude and chrome frozen when PAC + unallowed direct IP are active: claude=%v chrome=%v",
+			h.p.frozen[claude.PID], h.p.frozen[chromeProc.PID])
+	}
+}
+
+var directLeakChrome = procs.Proc{PID: 300, Name: "chrome", Path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+
+func newDirectLeakHarness(t *testing.T, edit func(*config.Config)) *harness {
+	h := newHarness(t, "64.137.54.87")
+	h.p.procs = append(h.p.procs, directLeakChrome)
+	c := h.g.cfg.Clone()
+	c.Apps = []string{"claude", "chrome"}
+	c.RouteCheck = false
+	c.DirectCheck = "block"
+	if edit != nil {
+		edit(c)
+	}
+	h.g.SetConfig(h.now, c)
+	h.step(0)
+	return h
+}
+
+func directLeakProbe(pac bool) ProbeResult {
+	r := ProbeResult{IP: "64.137.54.87", Country: "NL", Votes: 2, Proxy: "http://127.0.0.1:7890",
+		DirectIP: "95.24.1.1", DirectCountry: "RU"}
+	if pac {
+		r.PAC = "http://127.0.0.1:7890/pac"
+	}
+	return r
+}
+
+func TestDirectLeakNeverMasksFullBlockingReason(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason Reason
+		config func(*config.Config)
+		probe  func(*ProbeResult)
+	}{
+		{"DNS", DNSLeak, func(c *config.Config) { c.DNSCheck = "block" },
+			func(r *ProbeResult) { r.DNS, r.DNSCountry = "95.24.1.2", "RU" }},
+		{"IP reputation", IntelRisk, func(c *config.Config) { c.IPIntelCheck, c.IPIntelMode = true, "block" },
+			func(r *ProbeResult) { r.Intel = IntelInfo{Risk: "high"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirectLeakHarness(t, tc.config)
+			r := directLeakProbe(false)
+			h.probeFull(r)
+			tc.probe(&r)
+			h.probeFull(r)
+			s := h.g.Snapshot(h.now)
+			if s.Reason != tc.reason || s.Groups[0].DirectOnly || s.AllowedNow || !h.p.frozen[directLeakChrome.PID] {
+				t.Fatalf("expected full freeze for reason %v, got %+v", tc.reason, s.Groups[0])
+			}
+		})
+	}
+}
+
+func TestDirectLeakScopeAcrossProbeInvalidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*harness)
+		reason Reason
+	}{
+		{"network", func(h *harness) { h.fp = "en0=192.168.1.70"; h.step(time.Second) }, NetChanged},
+		{"settings", func(h *harness) {
+			if err := h.g.Update(h.now, func(c *config.Config) { c.CheckIPv6 = !c.CheckIPv6 }); err != nil {
+				h.t.Fatal(err)
+			}
+		}, NetChanged},
+		{"stuck", func(h *harness) { h.step(FastCheck); h.step(probeStuck + time.Second) }, Unconfirmed},
+	} {
+		for _, pac := range []bool{false, true} {
+			label := "/static"
+			want := tc.reason
+			if pac {
+				label = "/PAC"
+				want = DirectLeak
+			}
+			t.Run(tc.name+label, func(t *testing.T) {
+				h := newDirectLeakHarness(t, nil)
+				r := directLeakProbe(pac)
+				h.probeFull(r)
+				if h.p.frozen[directLeakChrome.PID] != pac {
+					t.Fatal("incorrect initial freeze scope")
+				}
+				tc.change(h)
+				s := h.g.Snapshot(h.now)
+				if s.Status != Suspect || s.Reason != want || s.PAC != "" || s.Groups[0].DirectOnly ||
+					!s.FrozenApps["chrome"] || !h.p.frozen[directLeakChrome.PID] {
+					t.Fatalf("lost full freeze while refreshing measurements: %+v PAC=%q", s.Groups[0], s.PAC)
+				}
+				h.probeFull(directLeakProbe(false))
+				if h.p.frozen[directLeakChrome.PID] || !h.g.Snapshot(h.now).Groups[0].DirectOnly {
+					t.Fatal("fresh static proxy result did not narrow freeze")
+				}
+			})
+		}
+	}
+}
+
+func TestDirectLeakKeepsScopeWhenOfflineBlockingIsOff(t *testing.T) {
+	h := newDirectLeakHarness(t, func(c *config.Config) {
+		c.BlockWhenOffline, c.FreezeOnNetworkChange = false, false
+	})
+	h.probeFull(directLeakProbe(false))
+	h.fp = "en0=192.168.1.70"
+	h.step(time.Second)
+	h.step(probeStuck + time.Second)
+	h.offline()
+	s := h.g.Snapshot(h.now)
+	if s.Status != Suspect || s.Reason != DirectLeak || !s.Groups[0].DirectOnly ||
+		!h.p.frozen[claude.PID] || h.p.frozen[directLeakChrome.PID] {
+		t.Fatalf("offline changed the known direct-only freeze: %+v", s.Groups[0])
+	}
+}
+
+func TestDirectLeakExpansionRestartsGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*harness)
+		reason Reason
+	}{
+		{"main IP", func(h *harness) { h.probe("95.24.1.2", "RU") }, IPNotAllowed},
+		{"PAC", func(h *harness) { h.probeFull(directLeakProbe(true)) }, DirectLeak},
+		{"network", func(h *harness) { h.fp = "en0=192.168.1.70"; h.step(time.Millisecond) }, NetChanged},
+		{"offline", func(h *harness) { h.offline() }, Offline},
+	} {
+		for _, prior := range []Status{Suspect, Blocked} {
+			label := "/suspect"
+			elapsed := 4 * time.Second
+			if prior == Blocked {
+				label = "/blocked"
+				elapsed = 5 * time.Second
+			}
+			t.Run(tc.name+label, func(t *testing.T) {
+				h := newDirectLeakHarness(t, func(c *config.Config) {
+					c.NeverClose = false
+					c.Grace = config.Duration(5 * time.Second)
+				})
+				h.probeFull(directLeakProbe(false))
+				h.step(elapsed)
+				h.want(prior)
+				tc.change(h)
+				s := h.g.Snapshot(h.now)
+				pid := directLeakChrome.PID
+				if s.Status != Suspect || s.Reason != tc.reason || s.GraceLeft != 5*time.Second || !h.p.frozen[pid] {
+					t.Fatalf("expected fresh grace for the browser, got %+v", s.Groups[0])
+				}
+				h.step(4 * time.Second)
+				if h.p.closed[pid] || h.p.killed[pid] {
+					t.Fatal("browser closed before its own grace expired")
+				}
+				h.step(time.Second)
+				if !h.p.closed[pid] || h.p.killed[pid] {
+					t.Fatal("browser must receive a polite close once its grace expires")
+				}
+			})
+		}
+	}
+}
+
+func TestDirectCheckModesAndUnreachableDirectPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, ip string
+		status         Status
+		warn           bool
+	}{
+		{"block", "block", "95.24.1.1", Suspect, false},
+		{"warn", "warn", "95.24.1.1", OK, true},
+		{"off", "off", "95.24.1.1", OK, false},
+		{"unreachable in block", "block", "", OK, false},
+		{"unreachable in warn", "warn", "", OK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirectLeakHarness(t, func(c *config.Config) { c.DirectCheck = tc.mode })
+			r := directLeakProbe(false)
+			r.DirectIP = tc.ip
+			if r.DirectIP == "" {
+				r.DirectCountry = ""
+			}
+			h.probeFull(r)
+			h.probeFull(r)
+			h.want(tc.status)
+			warnings := 0
+			for _, e := range h.events {
+				if e.Kind == EvDirectWarn && e.Notify {
+					warnings++
+				}
+			}
+			if warnings > 1 || (warnings == 1) != tc.warn || h.g.Snapshot(h.now).DirectWarning != tc.warn ||
+				h.p.frozen[claude.PID] != (tc.status == Suspect) {
+				t.Fatalf("incorrect direct policy: warnings=%d frozen=%v", warnings, h.p.frozen[claude.PID])
+			}
+		})
+	}
+}
+
+func TestDecliningFirstRunStartsFreshGrace(t *testing.T) {
+	h := newHarness(t)
+	c := h.g.cfg.Clone()
+	c.NeverClose = false
+	c.Grace = config.Duration(5 * time.Second)
+	h.g.SetConfig(h.now, c)
+	h.g.SetAwaitOnboarding(func() bool { return true })
+	h.step(0)
+	h.probe("82.10.20.30", "DE")
+	h.step(time.Minute)
+	h.want(Suspect)
+	if err := h.g.Update(h.now, func(c *config.Config) {
+		c.Allow = config.Allow{}
+		c.AllowInitialized = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.step(4 * time.Second)
+	if h.p.closed[claude.PID] || h.p.killed[claude.PID] {
+		t.Fatal("first-run grace was used up while waiting for the answer")
+	}
+	h.step(time.Second)
+	h.want(Blocked)
+	if !h.p.closed[claude.PID] {
+		t.Fatal("expected a polite close after the new grace period")
+	}
+}
+
+func TestExitPauseOnlyNotifiesAfterFreshProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unpause func(*harness)
+		ip, cc  string
+		notify  bool
+	}{
+		{"manual with recovery", func(h *harness) { h.g.Unpause(h.now) }, "64.137.54.87", "NL", false},
+		{"timer with persistent leak", func(h *harness) { h.step(time.Minute + time.Second) }, "95.24.1.1", "RU", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirectLeakHarness(t, func(c *config.Config) { c.NeverClose = false })
+			h.probe("64.137.54.87", "NL")
+			h.g.Pause(h.now, time.Minute)
+			h.probeFull(directLeakProbe(false))
+			h.events = nil
+			tc.unpause(h)
+			h.want(Suspect)
+			if !h.p.frozen[directLeakChrome.PID] || h.had(EvFrozen) {
+				t.Fatal("unpausing must freeze the browser silently even after a cached direct leak")
+			}
+			h.step(h.g.cfg.Grace.D() + time.Second)
+			h.want(Suspect)
+			h.probe(tc.ip, tc.cc)
+			notified := false
+			for _, e := range h.events {
+				notified = notified || e.Kind == EvFrozen && e.Notify
+				if e.Kind == EvResumed && e.Notify {
+					t.Fatal("silent precaution must not emit a recovery notification")
+				}
+			}
+			if notified != tc.notify || h.p.frozen[directLeakChrome.PID] != tc.notify {
+				t.Fatalf("fresh probe: notification=%v, frozen=%v", notified, h.p.frozen[directLeakChrome.PID])
+			}
+		})
+	}
+}
+
+func TestFirstRunNeverAutoAllowsGeoBlockedOrPendingOnboarding(t *testing.T) {
+	// 1. Geo-blocked countries and unknown country must never be auto-allowed on first run.
+	for _, cc := range []string{"RU", "BY", "CN", "HK", "IR", ""} {
+		h := newHarness(t)
+		h.step(0)
+		h.probe("95.24.1.1", cc)
+		h.want(Suspect)
+		if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() || h.had(EvAutoAllowed) {
+			t.Fatalf("first run auto-allowed restricted/unknown country %q", cc)
+		}
+		if !h.p.frozen[claude.PID] {
+			t.Fatalf("claude unfrozen on first run for country %q", cc)
+		}
+	}
+
+	// 2. Even for NL, while GUI onboarding window awaits user confirmation, stay frozen.
+	h := newHarness(t)
+	c := h.g.cfg.Clone()
+	c.NeverClose = false
+	c.Grace = config.Duration(5 * time.Second)
+	h.g.SetConfig(h.now, c)
+	pending := true
+	h.g.SetAwaitOnboarding(func() bool { return pending })
+
+	h.step(0)
+	h.probe("64.137.54.87", "NL")
+	h.want(Suspect)
+	if !h.g.Snapshot(h.now).Config.Allow.IsEmpty() || !h.p.frozen[claude.PID] {
+		t.Fatal("first run auto-allowed IP before user answered onboarding prompt")
+	}
+	// Grace timer must not kill apps while waiting for onboarding answer.
+	h.step(10 * time.Second)
+	if h.p.closed[claude.PID] || h.g.Snapshot(h.now).Status == Blocked {
+		t.Fatal("apps were closed while waiting for first-run onboarding confirmation")
+	}
+	// User clicks "Yes, this is my VPN" in onboarding window -> AllowCurrentIP unfreezes immediately.
+	if err := h.g.AllowCurrentIPErr(h.now); err != nil {
+		t.Fatalf("AllowCurrentIPErr failed: %v", err)
+	}
+	pending = false
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("claude still frozen after user confirmed VPN IP in onboarding")
+	}
+}
+
+func TestKnownBadIPBeforeUnpauseStaysFrozenOnProbeError(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		h := newHarness(t, "64.137.54.87")
+		c := h.g.cfg.Clone()
+		c.BlockWhenOffline = block
+		c.RouteCheck = false
+		c.NeverClose = false
+		c.Grace = config.Duration(5 * time.Second)
+		h.g.SetConfig(h.now, c)
+
+		h.step(0)
+		h.probe("64.137.54.87", "NL")
+		h.g.Pause(h.now, 15*time.Minute)
+		// VPN drops to foreign IP while paused.
+		h.probe("95.24.1.1", "RU")
+		h.g.Unpause(h.now)
+		h.step(500 * time.Millisecond)
+		if !h.p.frozen[claude.PID] {
+			t.Fatalf("block_when_offline=%v: expected claude frozen immediately on unpause", block)
+		}
+		// Post-pause probe fails (offline / timeout): must NEVER thaw apps over a known foreign IP.
+		h.offline()
+		h.step(500 * time.Millisecond)
+		if !h.p.frozen[claude.PID] || h.status() != Suspect {
+			t.Fatalf("block_when_offline=%v: app thawed after failed probe despite known foreign IP", block)
+		}
+		// Grace countdown must also resume rather than hanging forever in awaitingProbe.
+		h.step(5 * time.Second)
+		if h.status() != Blocked || !h.p.closed[claude.PID] {
+			t.Fatalf("block_when_offline=%v: expected grace to expire to Blocked after failed post-pause probe, got %v", block, h.status())
+		}
+	}
+
+	// Contrast: when the IP during pause was allowed (routine NetChanged precaution) and
+	// BlockWhenOffline is false, a post-pause offline probe still releases the precaution cleanly.
+	hOK := newHarness(t, "64.137.54.87")
+	cOK := hOK.g.cfg.Clone()
+	cOK.BlockWhenOffline = false
+	cOK.RouteCheck = false
+	hOK.g.SetConfig(hOK.now, cOK)
+	hOK.step(0)
+	hOK.probe("64.137.54.87", "NL")
+	hOK.g.Pause(hOK.now, 15*time.Minute)
+	hOK.g.Unpause(hOK.now)
+	if !hOK.p.frozen[claude.PID] {
+		t.Fatal("expected precautionary freeze immediately on unpause")
+	}
+	hOK.offline()
+	hOK.want(OK)
+	if hOK.p.frozen[claude.PID] {
+		t.Fatal("expected routine post-pause precaution to release on offline when BlockWhenOffline=false and no bad IP was seen")
+	}
+}
+
+func TestKnownDirectLeakStaysFrozenAcrossDirectTimeouts(t *testing.T) {
+	// 1. Confirmed direct leak followed by empty DirectIP timeouts must stay frozen.
+	h := newDirectLeakHarness(t, nil)
+	r := ProbeResult{
+		IP: "64.137.54.87", Country: "NL", Votes: 2,
+		Proxy:    "http://127.0.0.1:7890",
+		DirectIP: "95.24.1.1", DirectCountry: "RU",
+	}
+	h.probeFull(r)
+	if !h.p.frozen[claude.PID] || h.p.frozen[directLeakChrome.PID] {
+		t.Fatalf("expected claude frozen and chrome running on direct leak, got claude=%v chrome=%v",
+			h.p.frozen[claude.PID], h.p.frozen[directLeakChrome.PID])
+	}
+
+	h.step(2 * time.Second)
+	r.DirectIP, r.DirectCountry = "", ""
+	h.probeFull(r)
+	h.step(500 * time.Millisecond)
+	if !h.p.frozen[claude.PID] || h.status() != Suspect {
+		t.Fatal("terminal app thawed on single empty direct probe while proxy leak remained unresolved")
+	}
+	if s := h.g.Snapshot(h.now); s.DirectIP != "95.24.1.1" || s.Reason != DirectLeak {
+		t.Fatalf("expected sticky DirectIP=95.24.1.1 and Reason=DirectLeak, got ip=%q reason=%v", s.DirectIP, s.Reason)
+	}
+
+	// 2. Resolving via an allowed direct IP clears the leak, and a later empty direct probe does not re-freeze.
+	h.step(2 * time.Second)
+	r.DirectIP, r.DirectCountry = "64.137.54.87", "NL"
+	h.probeFull(r)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("expected claude to resume once direct IP became allowed")
+	}
+	h.step(5 * time.Second)
+	r.DirectIP, r.DirectCountry = "", ""
+	h.probeFull(r)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("empty direct probe after allowed direct IP must not falsely freeze")
+	}
+
+	// 3. Re-trigger leak, then network change clears the latched direct leak so an unreachable direct path on the new network is OK.
+	r.DirectIP, r.DirectCountry = "95.24.1.1", "RU"
+	h.probeFull(r)
+	h.want(Suspect)
+	h.fp = "en0=192.168.88.10"
+	h.step(500 * time.Millisecond)
+	r.DirectIP, r.DirectCountry = "", ""
+	h.probeFull(r)
+	h.want(OK)
+	if h.p.frozen[claude.PID] {
+		t.Fatal("network change must clear previous network's latched direct leak")
 	}
 }

@@ -40,21 +40,29 @@ var msgs = map[string]map[string]string{
 		"frozen.intel":        "Риск IP или часового пояса: на паузе, закрою через %s",
 		"frozen.intel.nc":     "Риск IP или часового пояса: на паузе (без закрытия)",
 		"blocked.intel":       "Закрыто: риск IP или часового пояса",
+		"frozen.direct":       "Терминал идёт мимо прокси VPN: на паузе, закрою через %s",
+		"frozen.direct.nc":    "Терминал идёт мимо прокси VPN: на паузе (без закрытия)",
+		"blocked.direct":      "Закрыто: терминал идёт мимо прокси VPN",
 		"now6":                "IPv6: %s",
 		"others":              "Другие сервисы видят: %s",
 		"reason.v6":           "IPv6 мимо VPN",
 		"reason.unconf":       "IP не подтверждён",
 		"reason.route":        "Маршрут к ИИ мимо VPN",
 		"reason.intel":        "риск IP или часового пояса",
+		"reason.direct":       "терминал идёт мимо прокси VPN",
+		"direct.unverified":   "прямой маршрут не подтверждён",
 		"ev.frozen.v6.b":      "IPv4 через VPN, но IPv6 %s идёт напрямую. Если не исправится за %s, закрою.",
 		"ev.frozen.unconf.b":  "Сервисы называют разные адреса (%s), похоже на утечку. Если не прояснится за %s, закрою.",
 		"ev.frozen.route.b":   "Маршрут до %s (%s) идёт мимо разрешённого VPN. Если не исправится за %s, закрою.",
 		"ev.frozen.intel.b":   "Выход %s не прошёл проверку репутации (%s). Если не исправится за %s, закрою.",
+		"ev.frozen.direct.b":  "Прямой адрес %s не разрешён. Включите режим TUN в VPN-клиенте. Если не исправится за %s, закрою.",
 		"ev.frozen.nc.b":      "Ожидание возврата разрешённого VPN (%s). Программа остаётся на паузе.",
 		"ev.blocked.v6.b":     "IPv6 %s идёт мимо VPN. Включите IPv6 в VPN или отключите его в системе.",
 		"ev.blocked.unconf.b": "Не удалось подтвердить IP: сервисы называют разные адреса (%s).",
 		"ev.blocked.route.b":  "Маршрут до %s (%s) идёт мимо VPN.",
 		"ev.blocked.intel.b":  "Выход %s не прошёл проверку репутации (%s). Проверьте VPN или часовой пояс.",
+		"ev.blocked.direct.b": "Прямой адрес %s не разрешён. Включите режим TUN в VPN-клиенте.",
+		"direct.presets":      "Пресеты Claude, Codex и Kimi включают и команды терминала, и окна приложений. Защита может заморозить окна тоже.",
 		"paused.until":        "Пауза до %s",
 		"paused.forever":      "Пауза до перезапуска SATOR Gate",
 		"now":                 "Сейчас: %s",
@@ -150,6 +158,11 @@ var msgs = map[string]map[string]string{
 		"ev.intelwarn":      "Предупреждение о репутации IP (%s): %s",
 		"ev.intelwarn.t":    "Проверьте репутацию IP",
 		"ev.intelwarn.b":    "Текущий выход %s отмечен как рискованный (%s). ИИ-сервисы могут ограничить доступ.",
+		"ev.pacwarn":        "Обнаружен автопрокси PAC: %s",
+		"ev.pacwarn.t":      "Обнаружен автопрокси PAC",
+		"ev.pacwarn.b":      "В системе включён автопрокси PAC (%s). Браузеры идут по скрипту, а терминал обходит его напрямую. Для надёжной защиты включите в VPN режим TUN.",
+		"ev.directwarn":     "Обнаружен неразрешённый прямой адрес: %s",
+		"ev.directwarn.t":   "Обнаружен прямой выход мимо прокси VPN",
 		"intel.sanctioned":  "подсанкционный регион",
 		"intel.datacenter":  "датацентр или хостинг",
 		"intel.tz":          "часовой пояс не совпадает",
@@ -192,21 +205,29 @@ var msgs = map[string]map[string]string{
 		"frozen.intel":        "IP or timezone risk: paused, closing in %s",
 		"frozen.intel.nc":     "IP or timezone risk: paused (no auto-close)",
 		"blocked.intel":       "Blocked: IP or timezone risk",
+		"frozen.direct":       "Terminal bypasses VPN proxy: frozen, closing in %s",
+		"frozen.direct.nc":    "Terminal bypasses VPN proxy: paused (no auto-close)",
+		"blocked.direct":      "Blocked: terminal bypasses VPN proxy",
 		"now6":                "IPv6: %s",
 		"others":              "Other services see: %s",
 		"reason.v6":           "IPv6 bypasses the VPN",
 		"reason.unconf":       "IP not confirmed",
 		"reason.route":        "AI route bypasses the VPN",
 		"reason.intel":        "IP or timezone risk",
+		"reason.direct":       "terminal bypasses VPN proxy",
+		"direct.unverified":   "direct route unconfirmed",
 		"ev.frozen.v6.b":      "IPv4 goes through the VPN, but IPv6 %s goes direct. If it isn't fixed within %s, I'll close it.",
 		"ev.frozen.unconf.b":  "Services report different addresses (%s), which looks like a leak. If it doesn't clear up within %s, I'll close it.",
 		"ev.frozen.route.b":   "Route to %s (%s) bypasses the allowed VPN. If it isn't fixed within %s, I'll close it.",
 		"ev.frozen.intel.b":   "Exit %s failed the IP quality check (%s). If it isn't fixed within %s, I'll close it.",
+		"ev.frozen.direct.b":  "Direct address %s is not allowed. Enable TUN mode in your VPN client. If it isn't fixed within %s, I'll close it.",
 		"ev.frozen.nc.b":      "Waiting for an allowed VPN (%s). The app remains paused.",
 		"ev.blocked.v6.b":     "IPv6 %s bypasses the VPN. Enable IPv6 in your VPN or turn it off in the system.",
 		"ev.blocked.unconf.b": "Couldn't confirm the IP: services report different addresses (%s).",
 		"ev.blocked.route.b":  "Route to %s (%s) bypasses the VPN.",
 		"ev.blocked.intel.b":  "Exit %s failed the IP quality check (%s). Check your VPN or system timezone.",
+		"ev.blocked.direct.b": "Direct address %s is not allowed. Enable TUN mode in your VPN client.",
+		"direct.presets":      "The Claude, Codex, and Kimi presets include terminal commands and desktop apps. Protection may freeze their windows too.",
 		"paused.until":        "Paused until %s",
 		"paused.forever":      "Paused until SATOR Gate restarts",
 		"now":                 "Now: %s",
@@ -302,6 +323,11 @@ var msgs = map[string]map[string]string{
 		"ev.intelwarn":      "IP reputation warning (%s): %s",
 		"ev.intelwarn.t":    "Check IP reputation",
 		"ev.intelwarn.b":    "Current exit %s is flagged as risky (%s). AI services may restrict access.",
+		"ev.pacwarn":        "PAC auto-proxy detected: %s",
+		"ev.pacwarn.t":      "PAC auto-proxy detected",
+		"ev.pacwarn.b":      "OS PAC auto-proxy is active (%s). Browsers follow the script while terminal apps go direct. Enable TUN mode in your VPN for reliable protection.",
+		"ev.directwarn":     "Unallowed direct address detected: %s",
+		"ev.directwarn.t":   "Direct egress bypasses the VPN proxy",
 		"intel.sanctioned":  "restricted region",
 		"intel.datacenter":  "datacenter or hosting",
 		"intel.tz":          "timezone mismatch",
@@ -445,6 +471,11 @@ func StatusLine(s guard.Snapshot) string {
 				return T("frozen.intel.nc")
 			}
 			return T("frozen.intel", Dur(s.GraceLeft))
+		case guard.DirectLeak:
+			if nc {
+				return T("frozen.direct.nc")
+			}
+			return T("frozen.direct", Dur(s.GraceLeft))
 		}
 		if nc {
 			return T("frozen.ip.nc")
@@ -464,6 +495,8 @@ func StatusLine(s guard.Snapshot) string {
 			return T("blocked.route")
 		case guard.IntelRisk:
 			return T("blocked.intel")
+		case guard.DirectLeak:
+			return T("blocked.direct")
 		}
 		return T("blocked.ip")
 	}
@@ -486,6 +519,8 @@ func reasonText(r guard.Reason) string {
 		return T("reason.route")
 	case guard.IntelRisk:
 		return T("reason.intel")
+	case guard.DirectLeak:
+		return T("reason.direct")
 	}
 	return T("reason.ip")
 }
@@ -550,6 +585,14 @@ func EventLine(e guard.Event) string {
 		s = T("ev.trusted", e.Network)
 	case guard.EvIntelWarn:
 		s = T("ev.intelwarn", intelDetail(e.Intel), ipc)
+	case guard.EvDirectWarn:
+		s = T("ev.directwarn", IPWithCountry(e.DirectIP, e.DirectCountry))
+	case guard.EvPACWarn:
+		pac := e.PAC
+		if pac == "" {
+			pac = "PAC"
+		}
+		s = T("ev.pacwarn", pac)
 	}
 	return e.At.Local().Format("15:04:05") + "  " + s
 }
@@ -582,6 +625,12 @@ func Notification(e guard.Event) (title, body string, ok bool) {
 			return T("ev.frozen.t", apps), T("ev.frozen.route.b", svc, IPWithCountry(e.RouteIP, e.RouteCountry), Dur(e.Dur)), true
 		case guard.IntelRisk:
 			return T("ev.frozen.t", apps), T("ev.frozen.intel.b", ipc, intelDetail(e.Intel), Dur(e.Dur)), true
+		case guard.DirectLeak:
+			dir := IPWithCountry(e.DirectIP, e.DirectCountry)
+			if dir == "" {
+				dir = T("direct.unverified")
+			}
+			return T("ev.frozen.t", apps), T("ev.frozen.direct.b", dir, Dur(e.Dur)) + " " + T("direct.presets"), true
 		}
 		return T("ev.frozen.t", apps), T("ev.frozen.ip.b", ipc, Dur(e.Dur)), true
 	case guard.EvResumed:
@@ -604,6 +653,12 @@ func Notification(e guard.Event) (title, body string, ok bool) {
 			return T("ev.blocked.t", apps), T("ev.blocked.route.b", svc, IPWithCountry(e.RouteIP, e.RouteCountry)), true
 		case guard.IntelRisk:
 			return T("ev.blocked.t", apps), T("ev.blocked.intel.b", ipc, intelDetail(e.Intel)), true
+		case guard.DirectLeak:
+			dir := IPWithCountry(e.DirectIP, e.DirectCountry)
+			if dir == "" {
+				dir = T("direct.unverified")
+			}
+			return T("ev.blocked.t", apps), T("ev.blocked.direct.b", dir) + " " + T("direct.presets"), true
 		}
 		return T("ev.blocked.t", apps), T("ev.blocked.ip.b", ipc), true
 	case guard.EvKilledNew:
@@ -614,6 +669,18 @@ func Notification(e guard.Event) (title, body string, ok bool) {
 		return T("ev.dnsleak.t"), T("ev.dnsleak.b", ipc), true
 	case guard.EvIntelWarn:
 		return T("ev.intelwarn.t"), T("ev.intelwarn.b", ipc, intelDetail(e.Intel)), true
+	case guard.EvDirectWarn:
+		dir := IPWithCountry(e.DirectIP, e.DirectCountry)
+		if dir == "" {
+			dir = T("direct.unverified")
+		}
+		return T("ev.directwarn.t"), T("ev.blocked.direct.b", dir), true
+	case guard.EvPACWarn:
+		pac := e.PAC
+		if pac == "" {
+			pac = "PAC"
+		}
+		return T("ev.pacwarn.t"), T("ev.pacwarn.b", pac), true
 	}
 	return "", "", false
 }
@@ -632,7 +699,7 @@ func TelegramText(e guard.Event) (string, bool) {
 	}
 	mark := map[guard.EventKind]string{
 		guard.EvFrozen: "🟠", guard.EvBlocked: "🔴", guard.EvKilledNew: "🔴",
-		guard.EvResumed: "🟢", guard.EvUnblocked: "🟢", guard.EvDNSLeak: "⚠️", guard.EvIntelWarn: "⚠️",
+		guard.EvResumed: "🟢", guard.EvUnblocked: "🟢", guard.EvDNSLeak: "⚠️", guard.EvIntelWarn: "⚠️", guard.EvPACWarn: "⚠️", guard.EvDirectWarn: "⚠️",
 	}[e.Kind]
 	if mark == "" {
 		return "", false // first-run and "allowed by you" events aren't alerts

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/sator/sator-gate/internal/config"
 	"github.com/sator/sator-gate/internal/guard"
+	"github.com/sator/sator-gate/internal/netwatch"
 	"github.com/sator/sator-gate/internal/procs"
 )
 
@@ -151,6 +153,7 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 		mu             sync.Mutex
 		updatesJSON    string
 		answered       []string
+		answerText     = map[string]string{}
 		sentMarkup     any
 		lastAllowedUpd string
 		inFlight       int
@@ -179,6 +182,7 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&p)
 			mu.Lock()
 			answered = append(answered, p["callback_query_id"])
+			answerText[p["callback_query_id"]] = p["text"]
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -243,8 +247,55 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 		t.Fatalf("unexpected inline keyboard markup: %s", ms)
 	}
 
-	// 5. PollActions ignores foreign chat_id (666666) and dispatches matching chat_id (777888).
+	// 5. PollActions drains pre-existing backlog on startup (never firing stale pause15),
+	// then dispatches live matching callbacks, ignores foreign/unknown ones, and skips
+	// callbacks accumulated across a Mac sleep gap.
+	fakeClock := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	tg.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return fakeClock
+	}
 	mu.Lock()
+	updatesJSON = `{"ok":true,"result":[
+		{"update_id":8,"callback_query":{"id":"cb-stale-pause","data":"sator:pause15","message":{"chat":{"id":777888}}}},
+		{"update_id":9,"callback_query":{"id":"cb-stale-foreign","data":"sator:pause15","message":{"chat":{"id":666666}}}}
+	]}`
+	mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gotCmds := make(chan string, 8)
+	go tg.PollActions(ctx, func() bool { return true }, func(cmd string) {
+		gotCmds <- cmd
+	})
+
+	// Wait for startup drain to answer cb-stale-pause without emitting any command.
+	deadlineDrain := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		nAns := len(answered)
+		mu.Unlock()
+		if nAns >= 1 {
+			break
+		}
+		select {
+		case c := <-gotCmds:
+			t.Fatalf("stale startup callback must not execute command, got %q", c)
+		case <-time.After(10 * time.Millisecond):
+		case <-deadlineDrain:
+			t.Fatal("timed out waiting for startup callback drain")
+		}
+	}
+	select {
+	case c := <-gotCmds:
+		t.Fatalf("stale startup callback executed command %q", c)
+	default:
+	}
+
+	// Enqueue live callbacks while PollActions is running normally.
+	mu.Lock()
+	fakeClock = fakeClock.Add(4 * time.Second)
 	updatesJSON = `{"ok":true,"result":[
 		{"update_id":10,"callback_query":{"id":"cb-foreign","data":"sator:pause15","message":{"chat":{"id":666666}}}},
 		{"update_id":11,"callback_query":{"id":"cb-check","data":"sator:check","message":{"chat":{"id":777888}}}},
@@ -253,13 +304,6 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 	]}`
 	mu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	gotCmds := make(chan string, 4)
-	go tg.PollActions(ctx, func() bool { return true }, func(cmd string) {
-		gotCmds <- cmd
-	})
-
 	var cmds []string
 	deadline := time.After(2 * time.Second)
 	for len(cmds) < 2 {
@@ -267,19 +311,50 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 		case c := <-gotCmds:
 			cmds = append(cmds, c)
 		case <-deadline:
-			t.Fatalf("timed out waiting for PollActions commands, got %v", cmds)
+			t.Fatalf("timed out waiting for live PollActions commands, got %v", cmds)
+		}
+	}
+	if cmds[0] != "check" || cmds[1] != "pause15" {
+		t.Fatalf("unexpected commands handled: %v", cmds)
+	}
+
+	// Simulate Mac sleeping for 2 hours while a user tapped Pause 15m in Telegram:
+	// first poll after wake must drain and skip cb-sleep-pause without calling handle.
+	mu.Lock()
+	fakeClock = fakeClock.Add(2 * time.Hour)
+	updatesJSON = `{"ok":true,"result":[
+		{"update_id":14,"callback_query":{"id":"cb-sleep-pause","data":"sator:pause15","message":{"chat":{"id":777888}}}}
+	]}`
+	mu.Unlock()
+
+	deadlineSleep := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		hasSleepAns := len(answered) >= 4
+		mu.Unlock()
+		if hasSleepAns {
+			break
+		}
+		select {
+		case c := <-gotCmds:
+			t.Fatalf("callback accumulated during sleep must not execute, got %q", c)
+		case <-time.After(10 * time.Millisecond):
+		case <-deadlineSleep:
+			t.Fatal("timed out waiting for post-sleep callback drain")
 		}
 	}
 	cancel()
 
-	if cmds[0] != "check" || cmds[1] != "pause15" {
-		t.Fatalf("unexpected commands handled: %v", cmds)
-	}
 	mu.Lock()
 	ansCopy := append([]string(nil), answered...)
+	startupText, sleepText := answerText["cb-stale-pause"], answerText["cb-sleep-pause"]
+	checkText, pauseText := answerText["cb-check"], answerText["cb-pause"]
 	mu.Unlock()
-	if len(ansCopy) != 2 || ansCopy[0] != "cb-check" || ansCopy[1] != "cb-pause" {
-		t.Fatalf("foreign or unknown callback was answered: %v", ansCopy)
+	if len(ansCopy) != 4 || ansCopy[0] != "cb-stale-pause" || ansCopy[1] != "cb-check" || ansCopy[2] != "cb-pause" || ansCopy[3] != "cb-sleep-pause" {
+		t.Fatalf("unexpected answered callback sequence: %v", ansCopy)
+	}
+	if startupText != "Нажатие устарело, повторите" || sleepText != startupText || checkText != "" || pauseText != "" {
+		t.Fatalf("unexpected callback messages: startup=%q sleep=%q check=%q pause=%q", startupText, sleepText, checkText, pauseText)
 	}
 
 	// 6. Concurrent PollActions and DetectChatID must serialize getUpdates (maxInFlight == 1).
@@ -318,4 +393,65 @@ func TestResolveInitialOwnedStopsMissingAndLegacyMigration(t *testing.T) {
 	if len(m3) != 1 || m3[4242] != 98765 {
 		t.Fatalf("expected exact FrozenPIDs map, got %#v", m3)
 	}
+}
+
+func TestRunnerProbeMeasuresDirectPathWhenSystemProxyActive(t *testing.T) {
+	t.Setenv("SATOR_GATE_DIR", t.TempDir())
+
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("95.165.12.44\n"))
+	}))
+	defer directSrv.Close()
+
+	proxyURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevInfo := currentProxyInfo
+	currentProxyInfo = func() netwatch.ProxyInfo {
+		return netwatch.ProxyInfo{URL: proxyURL, PAC: "http://127.0.0.1:7890/pac"}
+	}
+	defer func() { currentProxyInfo = prevInfo }()
+
+	cfg := config.Default()
+	cfg.IPServices = []string{directSrv.URL}
+	cfg.MinAgree = 1
+	cfg.CheckIPv6 = false
+	cfg.RouteCheck = false
+	cfg.DNSCheck = "off"
+	cfg.DirectCheck = "block"
+	cfg.IPIntelCheck = false
+	cfg.Allow.IPs = []string{"64.137.54.87"}
+	cfg.AllowInitialized = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := NewRunner(ctx, cfg, false)
+	r.probe(1, cfg)
+
+	select {
+	case res := <-r.results:
+		if res.Proxy != proxyURL.String() || res.PAC != "http://127.0.0.1:7890/pac" {
+			t.Fatalf("expected proxy and PAC metadata in ProbeResult, got proxy=%q pac=%q", res.Proxy, res.PAC)
+		}
+		if res.DirectIP != "95.165.12.44" {
+			t.Fatalf("expected DirectIP=95.165.12.44 from PublicIPDirect, got %q", res.DirectIP)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for Runner.probe result")
+	}
+
+	t.Run("off skips direct egress", func(t *testing.T) {
+		off := cfg.Clone()
+		off.DirectCheck = "off"
+		r.probe(2, off)
+		select {
+		case res := <-r.results:
+			if res.Proxy != proxyURL.String() || res.PAC == "" || res.DirectIP != "" || res.DirectCountry != "" {
+				t.Fatalf("disabled direct check returned unexpected result: %+v", res)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for probe with direct_check off")
+		}
+	})
 }

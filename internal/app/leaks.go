@@ -15,16 +15,18 @@ import (
 // own, AI service routes, IPv6, the DNS resolver, and (when a system proxy is
 // set) the address of programs that don't use it. The panel turns it into verdicts.
 type LeakReport struct {
-	At        time.Time         `json:"at"`
-	SplitMode bool              `json:"splitMode,omitempty"`
-	Proxy     string            `json:"proxy"` // host:port of the system proxy, "" if none
-	V4        []LeakIP          `json:"v4"`
-	Routes    []LeakIP          `json:"routes,omitempty"`
-	Direct    []LeakIP          `json:"direct"` // without the proxy; empty when there is none
-	V6        []LeakIP          `json:"v6"`
-	V6Off     bool              `json:"v6off"` // IPv6 checking is switched off in the settings
-	DNS       *LeakIP           `json:"dns"`
-	Intel     *netwatch.IPIntel `json:"intel,omitempty"`
+	At          time.Time         `json:"at"`
+	SplitMode   bool              `json:"splitMode,omitempty"`
+	DirectCheck string            `json:"directCheck"`
+	Proxy       string            `json:"proxy"`         // host:port of the system proxy, "" if none
+	PAC         string            `json:"pac,omitempty"` // active PAC URL (or "inline"/"wpad"), if any
+	V4          []LeakIP          `json:"v4"`
+	Routes      []LeakIP          `json:"routes,omitempty"`
+	Direct      []LeakIP          `json:"direct"` // without the proxy; empty when there is none
+	V6          []LeakIP          `json:"v6"`
+	V6Off       bool              `json:"v6off"` // IPv6 checking is switched off in the settings
+	DNS         *LeakIP           `json:"dns"`
+	Intel       *netwatch.IPIntel `json:"intel,omitempty"`
 }
 
 // LeakIP is one address with its country and whether the shared rules allow it.
@@ -43,6 +45,7 @@ type LeakIP struct {
 
 type leakDeps struct {
 	systemProxy func() *url.URL
+	proxyInfo   func() netwatch.ProxyInfo
 	eachService func(ctx context.Context, services []string, timeout time.Duration, v6, direct bool) []netwatch.Answer
 	checkRoutes func(ctx context.Context, targets []netwatch.RouteTarget, timeout time.Duration) []netwatch.RouteCheck
 	dnsResolver func(ctx context.Context) string
@@ -56,6 +59,7 @@ func CheckLeaks(ctx context.Context, cfg *config.Config) LeakReport {
 	intel := netwatch.NewIntel()
 	return checkLeaksWith(ctx, cfg, leakDeps{
 		systemProxy: netwatch.SystemProxy,
+		proxyInfo:   netwatch.SystemProxyInfo,
 		eachService: netwatch.EachService,
 		checkRoutes: netwatch.CheckRoutes,
 		dnsResolver: netwatch.DNSResolver,
@@ -66,9 +70,17 @@ func CheckLeaks(ctx context.Context, cfg *config.Config) LeakReport {
 
 func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakReport {
 	const timeout = 8 * time.Second
-	r := LeakReport{At: time.Now(), SplitMode: cfg.SplitMode}
-	if p := d.systemProxy(); p != nil {
-		r.Proxy = hostOf(p)
+	r := LeakReport{At: time.Now(), SplitMode: cfg.SplitMode, DirectCheck: cfg.DirectCheck}
+	if d.proxyInfo != nil {
+		pi := d.proxyInfo()
+		if pi.URL != nil {
+			r.Proxy = hostOf(pi.URL)
+		}
+		r.PAC = pi.PAC
+	} else if d.systemProxy != nil {
+		if p := d.systemProxy(); p != nil {
+			r.Proxy = hostOf(p)
+		}
 	}
 	mark := func(as []netwatch.Answer) []LeakIP {
 		out := make([]LeakIP, 0, len(as))
@@ -114,7 +126,7 @@ func checkLeaksWith(ctx context.Context, cfg *config.Config, d leakDeps) LeakRep
 		r.Routes = routes
 	}()
 
-	if r.Proxy != "" {
+	if r.Proxy != "" && (cfg.SplitMode || cfg.DirectCheck != "off") {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

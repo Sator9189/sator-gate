@@ -5,10 +5,14 @@ import (
 	"os/exec"
 )
 
-func SystemProxy() *url.URL {
+func SystemProxyInfo() ProxyInfo {
 	out, err := exec.Command("/usr/sbin/scutil", "--proxy").Output()
 	if err != nil {
-		return nil
+		return ProxyInfo{}
 	}
-	return parseScutil(string(out))
+	return parseScutilInfo(string(out))
+}
+
+func SystemProxy() *url.URL {
+	return SystemProxyInfo().URL
 }

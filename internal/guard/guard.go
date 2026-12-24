@@ -58,6 +58,7 @@ const (
 	DNSLeak             // DNS lookups go out somewhere else than the VPN (dns_check: block)
 	RouteBypass         // route_check: route to an AI service bypasses the allowed VPN
 	IntelRisk           // ip_intel_mode: block when IP is datacenter/sanctioned or timezone mismatches
+	DirectLeak          // system proxy or PAC is active while direct egress bypasses the allowed VPN
 )
 
 const (
@@ -104,7 +105,9 @@ type IntelInfo struct {
 type ProbeResult struct {
 	Gen                     uint64 // probe generation; stale results from previous networks/configs are dropped
 	IP, Country             string
-	DirectIP, DirectCountry string // populated in split_mode to display the direct/home IP alongside the AI tunnel IP
+	DirectIP, DirectCountry string // populated in split_mode or when an OS system proxy / PAC is active
+	Proxy                   string // active OS system proxy URL, if any
+	PAC                     string // active OS PAC URL (or "inline"/"wpad"), if any
 	Votes                   int    // how many IP services (or AI routes in split_mode) agreed on IP
 	Others                  []string
 	IP6, Country6           string   // public IPv6, empty if there is none
@@ -127,21 +130,26 @@ type Deps struct {
 	ConfigReadOnly    bool
 	Self              int
 	InitialOwnedStops map[int]int64 // PID -> Start from state.json so crash recovery only wakes owned stops
+	AwaitOnboarding   func() bool   // when true, first-run auto-allow waits for user confirmation in the first-run window
 }
 
 // group is a set of apps sharing one allow-list, with its own state.
 type group struct {
-	key        string // "" for the shared rules, else the app_rules key
-	tgts       []procs.Target
-	status     Status
-	reason     Reason
-	since      time.Time
-	frozen     map[int]procs.Proc
-	closing    map[int]time.Time
-	running    []procs.Proc
-	enforceErr string
-	failedApps map[string]string
-	notifiedKO bool // "can't start" already said during this block
+	key           string // "" for the shared rules, else the app_rules key
+	needsDirect   bool   // true when at least one target in this group can ignore the OS system proxy
+	directApps    map[string]bool
+	tgts          []procs.Target
+	status        Status
+	reason        Reason
+	directOnly    bool // only apps that may bypass a static proxy are subject to enforcement
+	awaitingProbe bool // provisional freeze after a pause
+	since         time.Time
+	frozen        map[int]procs.Proc
+	closing       map[int]time.Time
+	running       []procs.Proc
+	enforceErr    string
+	failedApps    map[string]string
+	notifiedKO    bool // "can't start" already said during this block
 }
 
 func newGroup(key string, st Status) *group {
@@ -170,6 +178,9 @@ type Guard struct {
 
 	ip, country             string
 	directIP, directCountry string
+	knownDirectIP           string
+	knownDirectCC           string
+	proxy, pac              string
 	lastDirectIP            string
 	prevDirectIP            string
 	directIPChanged         bool
@@ -198,6 +209,9 @@ type Guard struct {
 	lastStep                time.Time
 	dnsWarned               string
 	intelWarned             string
+	pacWarned               string
+	directWarned            string
+	onboardingWaiting       bool
 
 	counters Counters
 	history  []Event
@@ -230,6 +244,31 @@ func New(cfg *config.Config, d Deps) *Guard {
 	}
 	g.setConfig(cfg)
 	return g
+}
+
+// SetAwaitOnboarding wires the GUI first-run onboarding check before Run starts.
+func (g *Guard) SetAwaitOnboarding(fn func() bool) {
+	g.mu.Lock()
+	g.d.AwaitOnboarding = fn
+	g.onboardingWaiting = g.waitingOnboarding()
+	g.mu.Unlock()
+}
+
+func (g *Guard) waitingOnboarding() bool {
+	return !g.cfg.AllowInitialized && g.cfg.Allow.IsEmpty() && len(g.cfg.AppRules) == 0 &&
+		!g.d.ConfigReadOnly && g.d.AwaitOnboarding != nil && g.d.AwaitOnboarding()
+}
+
+func (g *Guard) refreshOnboarding(now time.Time) {
+	waiting := g.waitingOnboarding()
+	if g.onboardingWaiting && !waiting {
+		for _, gr := range g.groups {
+			if gr.status == Suspect {
+				gr.since = now
+			}
+		}
+	}
+	g.onboardingWaiting = waiting
 }
 
 // OnChange is called after every change with the new state and the events since the last call.
@@ -270,10 +309,19 @@ func (g *Guard) setConfig(c *config.Config) []procs.Proc {
 			gr = newGroup(key, Starting)
 			if base != nil {
 				gr.status, gr.reason, gr.since = base.status, base.reason, base.since
+				gr.directOnly, gr.awaitingProbe = base.directOnly, base.awaitingProbe
 			}
 		}
 		delete(old, key)
 		gr.tgts = byKey[key]
+		gr.needsDirect = false
+		gr.directApps = map[string]bool{}
+		for _, t := range gr.tgts {
+			if t.UsesDirect {
+				gr.needsDirect = true
+				gr.directApps[t.ID] = true
+			}
+		}
 		groups = append(groups, gr)
 	}
 	g.groups = groups
@@ -300,7 +348,11 @@ func (g *Guard) setConfig(c *config.Config) []procs.Proc {
 	return resumed
 }
 
-func (g *Guard) paused(now time.Time) bool { return now.Before(g.pausedUntil) }
+// paused compares wall-clock timestamps (stripping Go's monotonic reading, which
+// freezes while macOS sleeps and would stretch a 15m pause across overnight sleep).
+func (g *Guard) paused(now time.Time) bool {
+	return !g.pausedUntil.IsZero() && now.Round(0).Before(g.pausedUntil)
+}
 
 func (g *Guard) allowFor(gr *group) config.Allow {
 	if gr.key == "" {
@@ -332,6 +384,19 @@ func (g *Guard) maybeWarnIntel(now time.Time) {
 			g.intelWarned = k
 			g.emit(now, Event{Kind: EvIntelWarn, IP: g.ip, Country: g.country, Intel: g.intel, Notify: true})
 		}
+	}
+}
+
+func (g *Guard) maybeWarnPAC(now time.Time) {
+	if g.pac == "" || g.paused(now) || g.trusted() {
+		return
+	}
+	if k := g.netID + "|" + g.pac; k != g.pacWarned {
+		g.pacWarned = k
+		g.emit(now, Event{
+			Kind: EvPACWarn, IP: g.ip, Country: g.country,
+			DirectIP: g.directIP, DirectCountry: g.directCountry, PAC: g.pac, Notify: true,
+		})
 	}
 }
 
@@ -648,11 +713,12 @@ func (g *Guard) Step(now time.Time) {
 		if g.lastFP != "" {
 			g.emit(now, Event{Kind: EvNetChanged})
 			g.clearMeasurements()
+			g.knownDirectIP, g.knownDirectCC = "", ""
 			g.transientMisses = 0
 			if g.cfg.FreezeOnNetworkChange && !g.paused(now) {
 				for _, gr := range g.groups {
-					if gr.status == OK {
-						g.toSuspect(now, gr, NetChanged)
+					if gr.status == OK || gr.directOnly {
+						g.toSuspect(now, gr, NetChanged, false)
 					}
 				}
 			}
@@ -662,9 +728,7 @@ func (g *Guard) Step(now time.Time) {
 	}
 
 	if !g.pausedUntil.IsZero() && !g.paused(now) {
-		g.pausedUntil = time.Time{}
-		g.emit(now, Event{Kind: EvUnpaused})
-		g.nextCheck = now
+		g.exitPause(now)
 	}
 
 	if g.probing && now.Sub(g.probeStarted) > probeStuck {
@@ -672,21 +736,17 @@ func (g *Guard) Step(now time.Time) {
 		g.invalidateProbe(now)
 		if !g.paused(now) && g.cfg.BlockWhenOffline {
 			for _, gr := range g.groups {
-				if gr.status == OK {
-					g.toSuspect(now, gr, Unconfirmed)
+				if gr.status == OK || gr.directOnly {
+					g.toSuspect(now, gr, Unconfirmed, false)
 				}
 			}
 		}
 	}
-	if !g.probing && !now.Before(g.nextCheck) {
-		g.probing = true
-		g.probeGen++
-		g.probeStarted = now
-		g.d.StartProbe(g.probeGen, g.cfg.Clone())
-	}
+	g.startProbeIfDue(now)
 
+	g.refreshOnboarding(now)
 	for _, gr := range g.groups {
-		if !g.cfg.NeverClose && gr.status == Suspect && now.Sub(gr.since) >= g.cfg.Grace.D() {
+		if !g.cfg.NeverClose && !g.onboardingWaiting && !gr.awaitingProbe && gr.status == Suspect && now.Sub(gr.since) >= g.cfg.Grace.D() {
 			g.toBlocked(now, gr)
 		}
 	}
@@ -694,8 +754,43 @@ func (g *Guard) Step(now time.Time) {
 	g.publish(now)
 }
 
+func (g *Guard) startProbeIfDue(now time.Time) {
+	if !g.probing && !now.Before(g.nextCheck) {
+		g.probing = true
+		g.probeGen++
+		g.probeStarted = now
+		g.d.StartProbe(g.probeGen, g.cfg.Clone())
+	}
+}
+
+// exitPause ends a manual or timed pause by immediately freezing protected groups
+// before a fresh IP check completes, closing any leak window if VPN dropped during pause.
+func (g *Guard) exitPause(now time.Time) {
+	g.pausedUntil = time.Time{}
+	g.emit(now, Event{Kind: EvUnpaused})
+	g.transientMisses = 0
+
+	hasKnownMeasurement := !g.offline && (g.ip != "" || g.hasLiveCountryOnlyRoute())
+	for _, gr := range g.groups {
+		why := NetChanged
+		switch {
+		case g.offline && g.cfg.BlockWhenOffline:
+			why = Offline
+		case hasKnownMeasurement:
+			if verdict := g.verdict(gr); verdict != NoReason {
+				why = verdict
+			}
+		}
+		gr.awaitingProbe = true
+		g.toSuspect(now, gr, why, false)
+	}
+	g.clearMeasurements()
+	g.invalidateProbe(now)
+}
+
 func (g *Guard) clearMeasurements() {
 	g.ip, g.country, g.directIP, g.directCountry = "", "", "", ""
+	g.proxy, g.pac = "", ""
 	g.ip6, g.cc6, g.ip6Others, g.ip6Failed = "", "", nil, false
 	g.votes, g.others = 0, nil
 	g.dns, g.dnsCC, g.routes, g.intel = "", "", nil, IntelInfo{}
@@ -721,6 +816,12 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		return // stale probe from an older network or config; ignore safely
 	}
 	defer g.publish(now)
+	if !g.pausedUntil.IsZero() && !g.paused(now) {
+		// This probe started during the pause. Hold protection until the next one.
+		g.exitPause(now)
+		g.startProbeIfDue(now)
+		return
+	}
 	g.probing = false
 	g.known = true
 
@@ -753,24 +854,33 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 			g.emit(now, Event{Kind: EvOffline})
 		}
 		g.clearMeasurements()
+		g.proxy, g.pac = r.Proxy, r.PAC
 		if g.cfg.SplitMode && r.DirectIP != "" {
 			g.directIP, g.directCountry = r.DirectIP, r.DirectCountry
 		}
 		g.offline = true
 		g.nextCheck = now.Add(FastCheck)
+		g.maybeWarnPAC(now)
 		if g.paused(now) {
 			return
 		}
 		for _, gr := range g.groups {
 			switch {
-			case g.cfg.BlockWhenOffline && (gr.status == OK || gr.status == Starting):
-				g.toSuspect(now, gr, Offline)
+			case g.cfg.BlockWhenOffline && (gr.status == OK || gr.status == Starting || gr.directOnly || gr.awaitingProbe):
+				gr.awaitingProbe = false
+				g.toSuspect(now, gr, Offline, false)
 			case !g.cfg.BlockWhenOffline && gr.status == Suspect && gr.reason == NetChanged:
-				gr.status, gr.reason = OK, NoReason
-				g.resume(gr)
-				gr.closing = map[int]time.Time{}
+				g.toOK(now, gr)
+			case !g.cfg.BlockWhenOffline && gr.reason == DirectLeak && !gr.awaitingProbe:
+				// An offline result cannot refute a known direct leak or change its scope.
 			case gr.status == Suspect:
+				wasAwaiting := gr.awaitingProbe
+				gr.awaitingProbe = false
 				gr.reason = Offline
+				if wasAwaiting {
+					gr.since = now
+					g.announceFrozen(now, gr)
+				}
 			case !g.cfg.BlockWhenOffline && gr.status == Starting:
 				gr.status = OK
 			}
@@ -807,6 +917,16 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 	}
 	g.offline, g.ip, g.country = false, r.IP, r.Country
 	g.directIP, g.directCountry = r.DirectIP, r.DirectCountry
+	g.proxy, g.pac = r.Proxy, r.PAC
+	if g.cfg.SplitMode || r.Proxy == "" {
+		g.knownDirectIP, g.knownDirectCC = "", ""
+	} else if r.DirectIP != "" {
+		g.knownDirectIP, g.knownDirectCC = r.DirectIP, r.DirectCountry
+	} else if g.knownDirectIP != "" {
+		// A single silent direct probe cannot refute a previously observed direct IP while
+		// the same network and system proxy remain active.
+		g.directIP, g.directCountry = g.knownDirectIP, g.knownDirectCC
+	}
 	g.ip6, g.cc6, g.ip6Others, g.ip6Failed, g.votes, g.others = r.IP6, r.Country6, r.IP6Others, r.IP6Failed, r.Votes, r.Others
 	g.dns, g.dnsCC = r.DNS, r.DNSCountry
 	g.routes = append([]RouteResult(nil), r.Routes...)
@@ -816,7 +936,7 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		// First run: persist the confirmed IP before mutating in-memory config so disk failure never diverges.
 		next := g.cfg.Clone()
 		next.Allow.AddIP(r.IP)
-		if r.IP6 != "" && len(r.IP6Others) == 0 && !next.SplitMode {
+		if r.IP6 != "" && len(r.IP6Others) == 0 && !next.SplitMode && r.Country6 != "" && !isGeoBlockedAICountry(r.Country6) {
 			next.Allow.AddIP(r.IP6)
 		}
 		next.AllowInitialized = true
@@ -832,6 +952,8 @@ func (g *Guard) HandleProbe(now time.Time, r ProbeResult) {
 		}
 	}
 
+	g.maybeWarnPAC(now)
+	g.maybeWarnDirect(now)
 	if g.cfg.DNSCheck == "warn" && !g.trusted() && g.dnsLeak(g.cfg.Allow) {
 		if k := g.netID + "|" + g.dnsCC; k != g.dnsWarned {
 			g.dnsWarned = k
@@ -910,10 +1032,23 @@ func (g *Guard) splitAllowedIPCount(a config.Allow) int {
 	return allowedIPCountIn(g.routes, a)
 }
 
-// canAutoAllow intentionally requires a single unanimous IP (len(r.Others) == 0)
-// so first-run auto-allow never authorizes only half of a multi-IP split tunnel.
+// canAutoAllow requires a single unanimous IP in a non-geo-blocked jurisdiction
+// and waits for explicit user confirmation whenever the GUI onboarding card is pending.
 func (g *Guard) canAutoAllow(r ProbeResult) bool {
 	if r.IP == "" || len(r.Others) > 0 {
+		return false
+	}
+	if r.Country == "" || isGeoBlockedAICountry(r.Country) {
+		return false
+	}
+	if g.d.AwaitOnboarding != nil && g.d.AwaitOnboarding() {
+		return false
+	}
+	if !g.cfg.SplitMode && r.PAC != "" {
+		return false
+	}
+	if !g.cfg.SplitMode && g.cfg.DirectCheck == "block" && r.Proxy != "" && g.directIP != "" &&
+		(g.directCountry == "" || isGeoBlockedAICountry(g.directCountry)) {
 		return false
 	}
 	if g.cfg.SplitMode {
@@ -1141,7 +1276,31 @@ func (g *Guard) verdict(gr *group) Reason {
 	if g.cfg.IPIntelCheck && g.cfg.IPIntelMode == "block" && g.intelBad() {
 		return IntelRisk
 	}
+	if g.cfg.DirectCheck == "block" && g.directLeak(gr) {
+		return DirectLeak
+	}
 	return NoReason
+}
+
+func (g *Guard) directLeak(gr *group) bool {
+	return !g.cfg.SplitMode && g.proxy != "" && g.directIP != "" &&
+		(gr.needsDirect || g.pac != "") && !g.allowFor(gr).Matches(g.directIP, g.directCountry)
+}
+
+func (g *Guard) maybeWarnDirect(now time.Time) {
+	if g.cfg.DirectCheck != "warn" || g.paused(now) || g.trusted() {
+		return
+	}
+	for _, gr := range g.groups {
+		if g.directLeak(gr) {
+			key := g.netID + "|" + g.proxy + "|" + g.pac + "|" + g.directIP
+			if key != g.directWarned {
+				g.directWarned = key
+				g.emit(now, Event{Kind: EvDirectWarn, Reason: DirectLeak, DirectIP: g.directIP, DirectCountry: g.directCountry, PAC: g.pac, Notify: true})
+			}
+			return
+		}
+	}
 }
 
 func (g *Guard) reevaluateAll(now time.Time) {
@@ -1164,7 +1323,6 @@ func (g *Guard) reevaluateAll(now time.Time) {
 
 func (g *Guard) reevaluate(now time.Time, gr *group) {
 	if g.paused(now) {
-		gr.status, gr.reason = OK, NoReason
 		return
 	}
 	why := g.verdict(gr)
@@ -1172,21 +1330,24 @@ func (g *Guard) reevaluate(now time.Time, gr *group) {
 		g.toOK(now, gr)
 		return
 	}
-	switch gr.status {
-	case OK, Starting:
-		g.toSuspect(now, gr, why)
-	case Suspect:
-		if gr.reason != why {
-			gr.reason = why
+	directOnly := why == DirectLeak && g.pac == ""
+	switch {
+	case gr.status == OK || gr.status == Starting || gr.awaitingProbe || (gr.directOnly && !directOnly):
+		gr.awaitingProbe = false
+		g.toSuspect(now, gr, why, directOnly)
+	case gr.reason != why || gr.directOnly != directOnly:
+		gr.reason, gr.directOnly = why, directOnly
+		g.enforce(now)
+		if gr.status == Suspect {
 			g.announceFrozen(now, gr)
 		}
-	case Blocked:
-		gr.reason = why
 	}
 }
 
 func (g *Guard) event(gr *group, kind EventKind, apps []string, notify bool) Event {
-	e := Event{Kind: kind, Reason: gr.reason, IP: g.ip, Country: g.country, IP6: g.ip6, Country6: g.cc6,
+	e := Event{Kind: kind, Reason: gr.reason, IP: g.ip, Country: g.country,
+		DirectIP: g.directIP, DirectCountry: g.directCountry, PAC: g.pac,
+		IP6: g.ip6, Country6: g.cc6,
 		Others: g.others, DNS: g.dns, DNSCountry: g.dnsCC, Intel: g.intel, Apps: apps, Dur: g.cfg.Grace.D(), Notify: notify}
 	if gr.reason == RouteBypass {
 		if rt, ok := g.groupRouteBypass(gr, g.allowFor(gr)); ok {
@@ -1199,19 +1360,22 @@ func (g *Guard) event(gr *group, kind EventKind, apps []string, notify bool) Eve
 func (g *Guard) toOK(now time.Time, gr *group) {
 	switch gr.status {
 	case Suspect:
-		if len(gr.frozen) > 0 && gr.reason != NetChanged {
+		if len(gr.frozen) > 0 && gr.reason != NetChanged && !gr.awaitingProbe {
 			g.emit(now, g.event(gr, EvResumed, procs.AppNames(mapValues(gr.frozen)), true))
 		}
 	case Blocked:
 		g.emit(now, g.event(gr, EvUnblocked, gr.names(), true))
 	}
 	gr.status, gr.reason = OK, NoReason
+	gr.directOnly, gr.awaitingProbe = false, false
 	g.resume(gr)
 	gr.closing = map[int]time.Time{}
 }
 
-func (g *Guard) toSuspect(now time.Time, gr *group, r Reason) {
+func (g *Guard) toSuspect(now time.Time, gr *group, r Reason, directOnly bool) {
 	gr.status, gr.reason, gr.since = Suspect, r, now
+	gr.directOnly = directOnly
+	gr.closing = map[int]time.Time{}
 	g.nextCheck = now
 	g.enforce(now) // freeze right now, not on the next tick
 	g.announceFrozen(now, gr)
@@ -1219,7 +1383,7 @@ func (g *Guard) toSuspect(now time.Time, gr *group, r Reason) {
 
 // announceFrozen tells about the freeze unless it's a routine network-change check.
 func (g *Guard) announceFrozen(now time.Time, gr *group) {
-	if gr.reason == NetChanged {
+	if gr.reason == NetChanged || gr.awaitingProbe {
 		return
 	}
 	g.emit(now, g.event(gr, EvFrozen, procs.AppNames(mapValues(gr.frozen)), len(gr.frozen) > 0))
@@ -1436,6 +1600,17 @@ func (g *Guard) enforceGroup(now time.Time, gr *group) {
 		gr.failedApps = map[string]string{}
 	}
 	for i, p := range gr.running {
+		if gr.directOnly && !gr.directApps[p.AppID] {
+			// GUI and browser apps use the healthy OS system proxy; release if previously frozen.
+			if _, wasFrozen := gr.frozen[p.PID]; wasFrozen || (p.Stopped && g.ownsStop(p)) {
+				if err := g.d.Procs.Resume(p); err == nil {
+					gr.running[i].Stopped = false
+					delete(gr.frozen, p.PID)
+					delete(g.ownedStops, p.PID)
+				}
+			}
+			continue
+		}
 		alive[p.PID] = true
 		switch gr.status {
 		case Starting, Suspect:
@@ -1550,6 +1725,7 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 		prev.RouteCheck != c.RouteCheck ||
 		prev.CheckIPv6 != c.CheckIPv6 ||
 		prev.DNSCheck != c.DNSCheck ||
+		(prev.DirectCheck != c.DirectCheck && !c.SplitMode) ||
 		prev.MinAgree != c.MinAgree ||
 		!slices.Equal(prev.IPServices, c.IPServices) ||
 		!slices.Equal(prev.IPv6Services, c.IPv6Services) ||
@@ -1557,6 +1733,7 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 	if resumed := g.setConfig(c); len(resumed) > 0 {
 		g.emit(now, Event{Kind: EvResumed, IP: g.ip, Country: g.country, Apps: procs.AppNames(resumed), Notify: true})
 	}
+	g.refreshOnboarding(now)
 	g.releaseUntargeted()
 	if !c.IPIntelCheck {
 		g.intel = IntelInfo{}
@@ -1567,10 +1744,15 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 	if c.IPIntelMode != "warn" {
 		g.intelWarned = ""
 	}
+	if c.DirectCheck != "warn" {
+		g.directWarned = ""
+	}
 	if !c.SplitMode {
 		g.lastDirectIP = ""
 		g.prevDirectIP = ""
 		g.directIPChanged = false
+	} else {
+		g.knownDirectIP, g.knownDirectCC = "", ""
 	}
 	if netChanged {
 		// Drop cached measurements from the previous routing mode/service set so
@@ -1579,8 +1761,8 @@ func (g *Guard) apply(now time.Time, c *config.Config, save bool) error {
 		g.invalidateProbe(now)
 		if !g.paused(now) {
 			for _, gr := range g.groups {
-				if gr.status == OK {
-					gr.status, gr.reason, gr.since = Suspect, NetChanged, now
+				if gr.status == OK || gr.directOnly {
+					g.toSuspect(now, gr, NetChanged, false)
 				}
 			}
 		}
@@ -1750,13 +1932,15 @@ func (g *Guard) Pause(now time.Time, d time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	defer g.publish(now)
+	wallNow := now.Round(0)
 	if d == Forever {
-		g.pausedUntil = now.AddDate(100, 0, 0)
+		g.pausedUntil = wallNow.AddDate(100, 0, 0)
 	} else {
-		g.pausedUntil = now.Add(d)
+		g.pausedUntil = wallNow.Add(d)
 	}
 	for _, gr := range g.groups {
 		gr.status, gr.reason = OK, NoReason
+		gr.directOnly, gr.awaitingProbe = false, false
 		gr.closing = map[int]time.Time{}
 	}
 	g.resumeAll()
@@ -1770,10 +1954,9 @@ func (g *Guard) Unpause(now time.Time) {
 	if g.pausedUntil.IsZero() {
 		return
 	}
-	g.pausedUntil = time.Time{}
-	g.emit(now, Event{Kind: EvUnpaused})
-	g.nextCheck = now
-	g.reevaluateAll(now)
+	g.exitPause(now)
+	g.startProbeIfDue(now)
+	g.enforce(now)
 }
 
 // CheckNow re-checks the IP on the next step.

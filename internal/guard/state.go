@@ -30,6 +30,8 @@ const (
 	EvDNSLeak   // DNS resolver is elsewhere than the VPN (dns_check: warn)
 	EvTrusted   // on a trusted network (or it was just added)
 	EvIntelWarn // IP reputation or timezone warning (ip_intel_mode: warn)
+	EvPACWarn   // PAC / WPAD auto-proxy is active; routing depends on an external script
+	EvDirectWarn
 )
 
 // FrozenPID records a process frozen by SATOR Gate so crash recovery only resumes owned stops.
@@ -43,10 +45,12 @@ type Event struct {
 	Kind                                EventKind
 	Reason                              Reason
 	IP, Country                         string
+	DirectIP, DirectCountry             string
 	IP6, Country6                       string
 	Others                              []string
 	DNS, DNSCountry                     string
 	RouteService, RouteIP, RouteCountry string
+	PAC                                 string
 	Intel                               IntelInfo
 	Network                             string
 	Apps                                []string
@@ -60,6 +64,7 @@ type GroupState struct {
 	Apps       []string
 	Status     Status
 	Reason     Reason
+	DirectOnly bool
 	GraceLeft  time.Duration
 	Running    []string
 	Frozen     int
@@ -71,8 +76,11 @@ type Snapshot struct {
 	Reason                  Reason
 	IP, Country             string
 	DirectIP, DirectCountry string
+	DirectWarning           bool
 	DirectIPChanged         bool
 	PrevDirectIP            string
+	Proxy                   string // active OS system proxy URL, if any
+	PAC                     string // active OS PAC URL (or "inline"/"wpad"), if any
 	IP6, Country6           string
 	IP6Failed               bool     // IPv6 check was enabled, but all IPv6 probes failed/timed out
 	Others                  []string // addresses other IP services reported
@@ -104,6 +112,7 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 	s := Snapshot{
 		Status: OK,
 		IP:     g.ip, Country: g.country, DirectIP: g.directIP, DirectCountry: g.directCountry,
+		Proxy: g.proxy, PAC: g.pac,
 		IP6: g.ip6, Country6: g.cc6, IP6Failed: g.ip6Failed, Others: append([]string(nil), g.others...),
 		DNS: g.dns, DNSCountry: g.dnsCC, Routes: append([]RouteResult(nil), g.routes...), Intel: g.intel,
 		EnforceErr: g.enforceErr, ConfigReadOnly: g.d.ConfigReadOnly, NetID: g.netID,
@@ -128,9 +137,19 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 		}
 		sort.Slice(s.FrozenPIDs, func(i, j int) bool { return s.FrozenPIDs[i].PID < s.FrozenPIDs[j].PID })
 	}
+	anyTargets := false
+	for _, gr := range g.groups {
+		if len(gr.tgts) > 0 {
+			anyTargets = true
+			break
+		}
+	}
 	first := true
 	for _, gr := range g.groups {
-		gs := GroupState{Key: gr.key, Apps: gr.names(), Status: gr.status, Reason: gr.reason, Frozen: len(gr.frozen), EnforceErr: gr.enforceErr}
+		gs := GroupState{Key: gr.key, Apps: gr.names(), Status: gr.status, Reason: gr.reason, DirectOnly: gr.directOnly, Frozen: len(gr.frozen), EnforceErr: gr.enforceErr}
+		if g.cfg.DirectCheck == "warn" && !s.Paused() && !s.Offline && s.Network == "" && g.directLeak(gr) {
+			s.DirectWarning = true
+		}
 		if gr.enforceErr != "" && s.EnforceErr == "" {
 			s.EnforceErr = gr.enforceErr
 		}
@@ -146,16 +165,20 @@ func (g *Guard) snapshot(now time.Time) Snapshot {
 			s.EnforceErrApps[id] = msg
 		}
 		if gr.status == Suspect {
-			gs.GraceLeft = max(0, g.cfg.Grace.D()-now.Sub(gr.since))
+			gs.GraceLeft = g.cfg.Grace.D()
+			if !gr.awaitingProbe && !g.onboardingWaiting {
+				gs.GraceLeft = max(0, gs.GraceLeft-now.Sub(gr.since))
+			}
 		}
 		gs.Running = procs.AppNames(gr.running)
 		s.Running = append(s.Running, gr.running...)
 		s.Frozen += len(gr.frozen)
 		hasEgress := g.ip != "" || g.hasLiveCountryOnlyRoute()
 		if gr.key == "" {
-			s.AllowedNow = hasEgress && !g.offline && g.verdict(gr) == NoReason
+			why := g.verdict(gr)
+			s.AllowedNow = hasEgress && !g.offline && (why == NoReason || (why == DirectLeak && gr.directOnly))
 		}
-		if gr.key == "" && len(gr.tgts) == 0 && len(g.groups) > 1 {
+		if gr.key == "" && len(gr.tgts) == 0 && anyTargets {
 			s.Groups = append(s.Groups, gs)
 			continue
 		}
@@ -187,12 +210,14 @@ func (s Snapshot) key() string {
 	fmt.Fprintf(&b, "%d|%d|%s|%s|%s|%s|%t|%v|%s|%s|%s|%t|%d|%d|%d|%d|%v|%d|", s.Status, s.Reason, s.IP, s.Country, s.IP6, s.Country6, s.IP6Failed,
 		s.Others, s.DNS, s.DNSCountry, s.Network, s.Offline, int(s.GraceLeft.Seconds()), s.Frozen, len(s.FrozenApps), len(s.EnforceErrApps), s.PausedUntil.Unix(), len(s.Running))
 	for _, gr := range s.Groups {
-		fmt.Fprintf(&b, "%d%d%d%v;", gr.Status, gr.Reason, int(gr.GraceLeft.Seconds()), gr.Running)
+		fmt.Fprintf(&b, "%d%d%t%d%v;", gr.Status, gr.Reason, gr.DirectOnly, int(gr.GraceLeft.Seconds()), gr.Running)
 	}
-	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%t|%s|%s|%t|%s|%t|%d",
+	fmt.Fprintf(&b, "|%v|%v|%v|%v|%v|%v|%t|%t|%t|%t|%s|%t|%t|%s|%s|%s|%s|%t|%s|%s|%t|%s|%t|%d",
 		s.Config.Allow, s.Config.Apps, len(s.Config.CustomApps), s.Config.AppRules, s.Config.TrustedNetworks, s.Routes,
 		s.Config.NeverClose, s.Config.RouteCheck, s.Config.SplitMode, s.Config.IPIntelCheck, s.Config.IPIntelMode,
 		s.Config.Sound, s.Config.TelegramActions, s.Config.MenuBar,
+		s.Proxy, s.PAC,
 		s.DirectIP, s.DirectIPChanged, s.PrevDirectIP, s.Intel.Risk, s.Intel.TZMismatch, s.EnforceErr, s.ConfigReadOnly, len(s.FrozenPIDs))
+	fmt.Fprintf(&b, "|%s|%t", s.Config.DirectCheck, s.DirectWarning)
 	return b.String()
 }

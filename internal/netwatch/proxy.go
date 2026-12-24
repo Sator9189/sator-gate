@@ -11,8 +11,23 @@ import (
 // (v2rayN, Hiddify, Clash) work exactly as a system proxy, switched on and off
 // at runtime. Go doesn't read the system proxy, so it is read here on every check.
 
+// ProxyInfo describes the OS proxy configuration, including PAC / WPAD auto-proxy
+// settings that Go's HTTP transport cannot evaluate on its own.
+type ProxyInfo struct {
+	URL *url.URL // explicit HTTP, HTTPS or SOCKS5 proxy, if enabled
+	PAC string   // PAC URL (or "inline" / "wpad") when auto-proxy is active
+}
+
+// Active reports whether either an explicit system proxy or auto-proxy (PAC) is enabled.
+func (p ProxyInfo) Active() bool { return p.URL != nil || p.PAC != "" }
+
 // parseScutil reads `scutil --proxy` output (macOS).
 func parseScutil(out string) *url.URL {
+	return parseScutilInfo(out).URL
+}
+
+// parseScutilInfo reads both static proxies and PAC / WPAD settings from `scutil --proxy` (macOS).
+func parseScutilInfo(out string) ProxyInfo {
 	kv := map[string]string{}
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
@@ -21,16 +36,28 @@ func parseScutil(out string) *url.URL {
 			kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if kv["HTTPSEnable"] == "1" && kv["HTTPSProxy"] != "" {
-		return &url.URL{Scheme: "http", Host: hostPort(kv["HTTPSProxy"], kv["HTTPSPort"], "443")}
+	var info ProxyInfo
+	switch {
+	case kv["HTTPSEnable"] == "1" && kv["HTTPSProxy"] != "":
+		info.URL = &url.URL{Scheme: "http", Host: hostPort(kv["HTTPSProxy"], kv["HTTPSPort"], "443")}
+	case kv["SOCKSEnable"] == "1" && kv["SOCKSProxy"] != "":
+		info.URL = &url.URL{Scheme: "socks5", Host: hostPort(kv["SOCKSProxy"], kv["SOCKSPort"], "1080")}
+	case kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "":
+		info.URL = &url.URL{Scheme: "http", Host: hostPort(kv["HTTPProxy"], kv["HTTPPort"], "80")}
 	}
-	if kv["SOCKSEnable"] == "1" && kv["SOCKSProxy"] != "" {
-		return &url.URL{Scheme: "socks5", Host: hostPort(kv["SOCKSProxy"], kv["SOCKSPort"], "1080")}
+	if kv["ProxyAutoConfigEnable"] == "1" {
+		switch {
+		case kv["ProxyAutoConfigURLString"] != "":
+			info.PAC = kv["ProxyAutoConfigURLString"]
+		case kv["ProxyAutoConfigJavaScript"] != "":
+			info.PAC = "inline"
+		default:
+			info.PAC = "pac"
+		}
+	} else if kv["ProxyAutoDiscoveryEnable"] == "1" {
+		info.PAC = "wpad"
 	}
-	if kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "" {
-		return &url.URL{Scheme: "http", Host: hostPort(kv["HTTPProxy"], kv["HTTPPort"], "80")}
-	}
-	return nil
+	return info
 }
 
 // parseWinProxy reads the Internet Settings ProxyServer value (Windows):
@@ -62,6 +89,16 @@ func parseWinProxy(enabled bool, server string) *url.URL {
 		return &url.URL{Scheme: "http", Host: v}
 	}
 	return nil
+}
+
+// parseWinProxyInfo reads both static ProxyServer and PAC AutoConfigURL settings (Windows).
+// Windows enables WPAD AutoDetect out of the box on fresh installs, so only an explicit
+// AutoConfigURL counts as an active PAC script here.
+func parseWinProxyInfo(enabled bool, server, autoConfigURL string) ProxyInfo {
+	return ProxyInfo{
+		URL: parseWinProxy(enabled, server),
+		PAC: strings.TrimSpace(autoConfigURL),
+	}
 }
 
 func hostPort(host, port, def string) string {

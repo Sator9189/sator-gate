@@ -65,9 +65,14 @@ const L = {
     lk_dns_doh_memo: "1) Безопасный DNS (DoH) в браузере (chrome://settings/security) · 2) IPv6-DNS от роутера · 3) iCloud Private Relay",
     smartdns_ip_t: "Домашний IP сменился:",
     smartdns_ip_d: "если используете Smart DNS с привязкой IP, обновите его в кабинете сервиса.",
+    pac_warn_t: "Включён автопрокси PAC:",
+    pac_warn_d: "браузеры идут по правилам скрипта, а терминал и проверка SATOR Gate идут напрямую. Для надёжной защиты включите режим TUN.",
     lk_direct: "Программы без прокси", lk_direct_none: "Системный прокси не задан, все программы идут одним путём.",
+    lk_direct_pac: "Включён автопрокси PAC ({pac}): браузеры идут по скрипту, а терминал обходит его напрямую. Включите в VPN режим TUN.",
     lk_direct_ok: "Через прокси и напрямую один адрес: VPN заворачивает весь трафик.",
     lk_direct_unknown: "Не удалось проверить прямой маршрут: сервисы не ответили.",
+    lk_direct_off: "Проверка прямого выхода отключена в настройках.",
+    direct_warning: "Прямой адрес мимо прокси VPN отсутствует в списке разрешённых.",
     lk_direct_bad: "Программы, которые не смотрят на системный прокси (терминал, Claude Code, git, многие CLI), выходят с другого адреса. Включите в VPN-клиенте режим TUN («весь трафик»).",
     lk_direct_tun: "Памятка TUN: Happ → включите TUN · Clash Verge → Tun Mode",
     lk_direct_warn: "Без прокси трафик идёт с другого адреса, но он тоже разрешён.",
@@ -182,6 +187,7 @@ const L = {
     intel_info: "Только показывать", intel_warn: "Предупреждать", intel_block: "Ставить на паузу",
     o_never_close: "Не закрывать программы", o_never_close_d: "Держать на паузе до возврата разрешённого VPN",
     o_dns: "Утечка DNS", o_dns_d: "Запросы к сайтам идут мимо VPN", dns_warn: "Предупреждать", dns_block: "Ставить на паузу", dns_off: "Не проверять",
+    o_direct: "Прямой выход", o_direct_d: "Проверка адреса мимо системного прокси в обычном режиме VPN.",
     o_grace: "Ждать разрешённый IP", o_grace_d: "Затем программы закроются", o_close: "Ждать закрытия", o_close_d: "Затем закрыть принудительно",
     o_interval: "Сверять IP раз в", o_interval_d: "Когда всё в порядке", o_agree: "Сервисов должны совпасть", o_agree_d: "Чтобы поверить IP",
     o_menubar: "Рядом со значком", mb_ip: "Страна и IP", mb_country: "Только страна", mb_icon: "Ничего",
@@ -200,7 +206,7 @@ const L = {
     gate_ok: "Ворота открыты", gate_frozen: "Ворота закрыты", gate_blocked: "Ворота заперты", gate_starting: "Проверяю выход", gate_paused: "Охрана отдыхает",
     say_ok: "Программы выходят в интернет через разрешённый адрес. Проверка каждые {n}\u00A0с.", say_close: "Закрою программы через {n}\u00A0с, если адрес не вернётся.", say_wait: "Программы ждут на паузе, пока не вернётся разрешённый адрес.",
     say_blocked: "Программы закрыты, пока не вернётся разрешённый адрес.", say_starting: "Сверяю адрес с несколькими сервисами, это доля секунды.", say_paused: "Программы работают без проверки", say_until: "до",
-    exit_t: "Выход", verdict_ok: "адрес разрешён", verdict_no: "адрес не разрешён", verdict_intel: "риск IP или пояса", verdict_route: "маршрут мимо VPN", verdict_dns: "утечка DNS",
+    exit_t: "Выход", verdict_ok: "адрес разрешён", verdict_no: "адрес не разрешён", verdict_intel: "риск IP или пояса", verdict_route: "маршрут мимо VPN", verdict_dns: "утечка DNS", verdict_direct: "терминал мимо прокси",
     intel_tune: "Режим проверки",
     cp_net: "Сеть", cp_rep: "Репутация", cp_v6_off: "не проверяю", cp_routes: "Маршруты ИИ", cp_off: "выключено",
     cp_rt_via: "{ok}/{all} через VPN", cp_rt_silent: "молчит", cp_rt_bypass: "мимо", cp_rt_split: "разные IP", cp_rt_single: "единый выход",
@@ -242,9 +248,14 @@ const L = {
     lk_dns_doh_memo: "1) Browser Secure DNS / DoH (chrome://settings/security) · 2) Router IPv6 DNS · 3) iCloud Private Relay",
     smartdns_ip_t: "Home IP changed:",
     smartdns_ip_d: "if you use IP-bound Smart DNS, update your IP in the service dashboard.",
+    pac_warn_t: "PAC auto-proxy is active:",
+    pac_warn_d: "browsers follow the script rules while terminal apps and SATOR Gate probes go direct. Enable TUN mode for reliable protection.",
     lk_direct: "Programs without the proxy", lk_direct_none: "No system proxy, all programs take the same way.",
+    lk_direct_pac: "PAC auto-proxy is active ({pac}): browsers follow the script while terminal apps go direct. Enable TUN mode in your VPN.",
     lk_direct_ok: "With and without the proxy, the same address: the VPN carries all traffic.",
     lk_direct_unknown: "Could not verify the direct route: services did not respond.",
+    lk_direct_off: "Direct egress checking is turned off in settings.",
+    direct_warning: "The address that bypasses the VPN proxy is outside the allowlist.",
     lk_direct_bad: "Programs that ignore the system proxy (terminal, Claude Code, git, most CLIs) go out from another address. Turn on TUN (\"all traffic\") mode in the VPN client.",
     lk_direct_tun: "TUN memo: Happ → enable TUN · Clash Verge → Tun Mode",
     lk_direct_warn: "Without the proxy traffic leaves from another address, but it is allowed too.",
@@ -359,6 +370,7 @@ const L = {
     intel_info: "Show only", intel_warn: "Warn", intel_block: "Pause apps",
     o_never_close: "Never close apps", o_never_close_d: "Keep apps paused until an allowed VPN returns",
     o_dns: "DNS leaks", o_dns_d: "Lookups bypass the VPN", dns_warn: "Warn", dns_block: "Pause", dns_off: "Don't check",
+    o_direct: "Direct egress", o_direct_d: "Check the address that bypasses the system proxy in regular VPN mode.",
     o_grace: "Wait for an allowed IP", o_grace_d: "Then apps are closed", o_close: "Wait for apps to quit", o_close_d: "Then force them",
     o_interval: "Check the IP every", o_interval_d: "While all is well", o_agree: "Services must agree", o_agree_d: "To trust an IP",
     o_menubar: "Next to the icon", mb_ip: "Country and IP", mb_country: "Country only", mb_icon: "Nothing",
@@ -377,7 +389,7 @@ const L = {
     gate_ok: "Gate is open", gate_frozen: "Gate is shut", gate_blocked: "Gate is locked", gate_starting: "Checking the exit", gate_paused: "Guard is off duty",
     say_ok: "Apps go online through an allowed address. Checked every {n}\u00A0s.", say_close: "I'll close the apps in {n}\u00A0s unless the address comes back.", say_wait: "Apps wait, paused, until an allowed address is back.",
     say_blocked: "Apps are closed until an allowed address is back.", say_starting: "Comparing the address across several services, a split second.", say_paused: "Apps run unchecked", say_until: "until",
-    exit_t: "Exit", verdict_ok: "address allowed", verdict_no: "address not allowed", verdict_intel: "IP or TZ risk", verdict_route: "route bypass", verdict_dns: "DNS leak",
+    exit_t: "Exit", verdict_ok: "address allowed", verdict_no: "address not allowed", verdict_intel: "IP or TZ risk", verdict_route: "route bypass", verdict_dns: "DNS leak", verdict_direct: "terminal bypasses proxy",
     intel_tune: "Check mode",
     cp_net: "Network", cp_rep: "Reputation", cp_v6_off: "not checked", cp_routes: "AI routes", cp_off: "off",
     cp_rt_via: "{ok}/{all} via VPN", cp_rt_silent: "no reply", cp_rt_bypass: "bypass", cp_rt_split: "split IPs", cp_rt_single: "single exit",
@@ -634,13 +646,18 @@ function globalBanners() {
   const cfgRo = S.configReadOnly
     ? `<div class="banner warn">${svg("warn")}<b class="banner-txt">${t("cfg_ro")}</b><span class="grow"></span><div class="banner-acts"><button class="btn small" data-op="open_config">${t("open_config")}</button><button class="btn small primary" data-op="restore_last_good">${t("cfg_restore")}</button></div></div>`
     : "";
-  const smartDnsIp = S.splitMode && S.directIpChanged
+    const smartDnsIp = S.splitMode && S.directIpChanged
     ? `<div class="banner warn">${svg("warn")}<span class="banner-txt"><b>${t("smartdns_ip_t")}</b>${S.directIp ? ` <span class="mono">${esc(maskIP(S.directIp))}</span> ·` : ""} ${t("smartdns_ip_d")}</span></div>`
+    : "";
+  const pacWarn = !S.paused && S.pac
+    ? `<div class="banner warn">${svg("warn")}<span class="banner-txt"><b>${t("pac_warn_t")}</b> <span class="mono">${esc(S.pac)}</span> · ${t("pac_warn_d")}</span></div>`
     : "";
   return [
     connLost ? `<div class="banner bad">${svg("warn")}<b>${t("lost_conn")}</b></div>` : "",
     cfgRo,
     smartDnsIp,
+    pacWarn,
+    !S.paused && S.directWarning ? `<div class="banner warn">${svg("warn")}<b>${t("direct_warning")}</b></div>` : "",
     S.enforceError ? `<div class="banner bad">${svg("warn")}<b>${t("enforce_err")}: ${esc(S.enforceError)}</b></div>` : "",
     upd,
   ].join("");
@@ -721,6 +738,7 @@ function overview() {
     if (!S.allowedNow) verdictTxt = t("verdict_no");
     else if (!S.paused && S.reason === "intel") verdictTxt = t("verdict_intel");
     else if (!S.paused && S.reason === "route") verdictTxt = t("verdict_route");
+    else if (!S.paused && S.reason === "direct") verdictTxt = t("verdict_direct");
     else if (!S.paused && S.reason === "dns") verdictTxt = t("verdict_dns");
     else verdictTxt = t("verdict_ok");
   }
@@ -1143,6 +1161,7 @@ function settings() {
     ${toggleSet("route_check", t("o_route_check"), t("o_route_check_d"), split ? true : s.route_check, split)}
     ${toggleSet("check_ipv6", t("o_ipv6"), t("o_ipv6_d"), s.check_ipv6, split)}
     ${selSet("dns_check", t("o_dns"), t("o_dns_d"), s.dns_check, [["warn", t("dns_warn")], ["block", t("dns_block")], ["off", t("dns_off")]], split)}
+    ${selSet("direct_check", t("o_direct"), t("o_direct_d"), s.direct_check, [["block", t("dns_block")], ["warn", t("dns_warn")], ["off", t("dns_off")]], split)}
     ${toggleSet("block_when_offline", t("o_offline"), t("o_offline_d"), s.block_when_offline)}
     ${toggleSet("ip_intel_check", t("o_ip_intel"), t("o_ip_intel_d"), s.ip_intel_check)}
     ${s.ip_intel_check ? selSet("ip_intel_mode", t("o_ip_intel_mode"), t("o_ip_intel_mode_d"), intelMode, [["info", t("intel_info")], ["warn", t("intel_warn")], ["block", t("intel_block")]]) : ""}
@@ -1335,13 +1354,16 @@ function leakFindings(r) {
     out.push([r.splitMode ? "info" : "warn", t("lk_v4"), `${addr(v4[0])}. ${r.splitMode ? t("lk_v4_split_mode") : t("lk_v4_notallowed")}`, allowBtn]);
   } else out.push(["ok", t("lk_v4"), `${addr(v4[0])}. ${t("lk_v4_ok")}`]);
 
-  if (!r.proxy) out.push(["info", t("lk_direct"), t("lk_direct_none")]);
+  if (r.directCheck === "off" && !r.splitMode && r.proxy) out.push(["info", t("lk_direct"), t("lk_direct_off")]);
+  else if (r.pac && !r.proxy) out.push(["warn", t("lk_direct"), t("lk_direct_pac").replace("{pac}", esc(r.pac))]);
+  else if (!r.proxy) out.push(["info", t("lk_direct"), t("lk_direct_none")]);
   else {
+    const pacNote = r.pac ? ` · PAC: ${esc(r.pac)}` : "";
     const d = (r.direct || []).find((a) => !a.error);
-    if (!d) out.push(["warn", t("lk_direct"), `${t("lk_direct_unknown")} <span class="muted">(${esc(r.proxy)})</span>`]);
-    else if (ips.includes(d.ip)) out.push(["ok", t("lk_direct"), `${t("lk_direct_ok")} <span class="muted">(${esc(r.proxy)})</span>`]);
-    else if (!d.allowed) out.push(["bad", t("lk_direct"), `${addr(d)}. ${t("lk_direct_bad")}<div class="leak-memo mono">${esc(t("lk_direct_tun"))}</div>`]);
-    else out.push(["warn", t("lk_direct"), `${addr(d)}. ${t("lk_direct_warn")}`]);
+    if (!d) out.push(["warn", t("lk_direct"), `${t("lk_direct_unknown")} <span class="muted">(${esc(r.proxy)}${pacNote})</span>`]);
+    else if (!r.pac && ips.includes(d.ip)) out.push(["ok", t("lk_direct"), `${t("lk_direct_ok")} <span class="muted">(${esc(r.proxy)})</span>`]);
+    else if (!d.allowed) out.push([r.directCheck === "warn" && !r.splitMode ? "warn" : "bad", t("lk_direct"), `${addr(d)}. ${t("lk_direct_bad")} <span class="muted">(${esc(r.proxy)}${pacNote})</span><div class="leak-memo mono">${esc(t("lk_direct_tun"))}</div>`]);
+    else out.push(["warn", t("lk_direct"), `${addr(d)}. ${r.pac ? t("lk_direct_pac").replace("{pac}", esc(r.pac)) : t("lk_direct_warn")}`]);
   }
 
   if (r.v6off) out.push(["info", t("lk_v6"), t("lk_v6_off")]);
@@ -1483,7 +1505,8 @@ function routeMapCard(report) {
   let directCC = "";
   let routes = [];
   if (fromReport) {
-    const directPool = report.proxy && (report.direct || []).some((a) => !a.error) ? report.direct : report.v4;
+    const hasDirect = (report.direct || []).some((a) => !a.error && a.ip);
+    const directPool = report.proxy && (!splitMode || hasDirect) ? report.direct : report.v4;
     const directAns = (directPool || []).find((a) => !a.error && a.ip);
     if (directAns) {
       directIP = directAns.ip;
@@ -1494,8 +1517,11 @@ function routeMapCard(report) {
     if (S.splitMode) {
       directIP = S.directIp || "";
       directCC = S.directCountry?.code || "";
-    } else if (!S.offline && S.ip) {
-      directIP = S.ip;
+    } else if (!S.offline && S.directIp) {
+      directIP = S.directIp;
+      directCC = S.directCountry?.code || "";
+    } else if (!S.offline && !S.proxy) {
+      directIP = S.ip || "";
       directCC = S.country?.code || "";
     }
     routes = (S.routes || []).map((rt) => {

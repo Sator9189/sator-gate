@@ -132,6 +132,9 @@ func run(tray bool) {
 	if err := srv.Start(ctx); err != nil {
 		app.Logf("panel server: %v", err)
 	}
+	if tray {
+		r.G.SetAwaitOnboarding(srv.OnboardingPending)
+	}
 	srv.StartExt(ctx)
 
 	done := make(chan struct{})

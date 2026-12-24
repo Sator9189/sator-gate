@@ -42,7 +42,8 @@ func Fingerprint() string {
 		}
 	}
 	fp := fingerprintOf(addrs, runtime.GOOS)
-	if p := SystemProxy(); p != nil && p.Host != "" {
+	pinfo := SystemProxyInfo()
+	if p := pinfo.URL; p != nil && p.Host != "" {
 		if fp != "" {
 			fp += ","
 		}
@@ -51,6 +52,12 @@ func Fingerprint() string {
 		} else {
 			fp += "proxy=" + p.Host
 		}
+	}
+	if pinfo.PAC != "" {
+		if fp != "" {
+			fp += ","
+		}
+		fp += "pac=" + pinfo.PAC
 	}
 	return fp
 }

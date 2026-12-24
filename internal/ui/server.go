@@ -521,6 +521,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"enforceError": snap.EnforceErr, "configReadOnly": snap.ConfigReadOnly,
 		"graceLeft": int(snap.GraceLeft.Seconds()), "paused": snap.Paused(), "pausedUntil": pausedUntil,
 		"ip": snap.IP, "country": countryOf(snap.Country), "directIp": snap.DirectIP, "directCountry": countryOf(snap.DirectCountry),
+		"proxy": snap.Proxy, "pac": snap.PAC, "directWarning": snap.DirectWarning,
 		"directIpChanged": snap.DirectIPChanged, "prevDirectIp": snap.PrevDirectIP,
 		"ip6": snap.IP6, "country6": countryOf(snap.Country6), "ip6Failed": snap.IP6Failed,
 		"others": snap.Others, "offline": snap.Offline, "allowedNow": snap.AllowedNow,
@@ -534,7 +535,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 			"split_mode": cfg.SplitMode, "ip_intel_check": cfg.IPIntelCheck, "ip_intel_mode": cfg.IPIntelMode,
 			"check_interval": int(cfg.CheckInterval.D().Seconds()), "min_agree": cfg.MinAgree,
 			"freeze_on_network_change": cfg.FreezeOnNetworkChange, "block_when_offline": cfg.BlockWhenOffline,
-			"check_ipv6": cfg.CheckIPv6, "dns_check": cfg.DNSCheck, "notifications": cfg.Notifications,
+			"check_ipv6": cfg.CheckIPv6, "dns_check": cfg.DNSCheck, "direct_check": cfg.DirectCheck, "notifications": cfg.Notifications,
 			"sound": cfg.Sound, "telegram_actions": cfg.TelegramActions,
 			"menubar": cfg.MenuBar, "update_check": cfg.UpdateCheck, "language": cfg.Language, "usage_ping": cfg.UsagePing,
 		},
@@ -613,12 +614,12 @@ func (s *Server) leaks() map[string]any {
 }
 
 func reasonKey(r guard.Reason) string {
-	return [...]string{"", "net", "ip", "offline", "v6", "unconf", "dns", "route", "intel"}[r]
+	return [...]string{"", "net", "ip", "offline", "v6", "unconf", "dns", "route", "intel", "direct"}[r]
 }
 
 func eventKind(k guard.EventKind) string {
 	switch k {
-	case guard.EvFrozen, guard.EvDNSLeak, guard.EvIntelWarn:
+	case guard.EvFrozen, guard.EvDNSLeak, guard.EvIntelWarn, guard.EvPACWarn, guard.EvDirectWarn:
 		return "warn"
 	case guard.EvBlocked, guard.EvKilledNew, guard.EvOffline:
 		return "bad"
@@ -958,6 +959,7 @@ func (s *Server) settings(now time.Time, raw json.RawMessage) error {
 	// Validate every key and value type before mutating config so invalid compound payloads never partially apply.
 	enums := map[string][]string{
 		"dns_check":     {"warn", "block", "off"},
+		"direct_check":  {"block", "warn", "off"},
 		"ip_intel_mode": {"info", "warn", "block"},
 		"menubar":       {"ip", "country", "icon"},
 		"language":      {"auto", "ru", "en"},
@@ -1037,6 +1039,9 @@ func (s *Server) settings(now time.Time, raw json.RawMessage) error {
 		}
 		if v, ok := m["dns_check"].(string); ok {
 			c.DNSCheck = v
+		}
+		if v, ok := m["direct_check"].(string); ok {
+			c.DirectCheck = v
 		}
 		if v, ok := m["ip_intel_mode"].(string); ok {
 			c.IPIntelMode = v
