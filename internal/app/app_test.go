@@ -171,7 +171,10 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 			body := updatesJSON
 			updatesJSON = `{"ok":true,"result":[]}`
 			mu.Unlock()
-			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-time.After(15 * time.Millisecond):
+			case <-r.Context().Done():
+			}
 			mu.Lock()
 			inFlight--
 			mu.Unlock()
@@ -266,9 +269,13 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gotCmds := make(chan string, 8)
-	go tg.PollActions(ctx, func() bool { return true }, func(cmd string) {
-		gotCmds <- cmd
-	})
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		tg.PollActions(ctx, func() bool { return true }, func(cmd string) {
+			gotCmds <- cmd
+		})
+	}()
 
 	// Wait for startup drain to answer cb-stale-pause without emitting any command.
 	deadlineDrain := time.After(2 * time.Second)
@@ -343,7 +350,31 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 			t.Fatal("timed out waiting for post-sleep callback drain")
 		}
 	}
+	mu.Lock()
+	if maxInFlight > 1 {
+		mu.Unlock()
+		t.Fatalf("concurrent getUpdates calls overlapped before cancel (maxInFlight=%d)", maxInFlight)
+	}
+	mu.Unlock()
 	cancel()
+	<-done1
+	deadlineIdle := time.After(time.Second)
+	for {
+		mu.Lock()
+		busy := inFlight
+		if busy == 0 {
+			maxInFlight = 0
+		}
+		mu.Unlock()
+		if busy == 0 {
+			break
+		}
+		select {
+		case <-time.After(2 * time.Millisecond):
+		case <-deadlineIdle:
+			t.Fatal("timed out waiting for cancelled getUpdates handler to finish")
+		}
+	}
 
 	mu.Lock()
 	ansCopy := append([]string(nil), answered...)
@@ -359,14 +390,19 @@ func TestTelegramDetectChatIDAndPollActions(t *testing.T) {
 
 	// 6. Concurrent PollActions and DetectChatID must serialize getUpdates (maxInFlight == 1).
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	go tg.PollActions(ctx2, func() bool { return true }, func(string) {})
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		tg.PollActions(ctx2, func() bool { return true }, func(string) {})
+	}()
 	for i := 0; i < 3; i++ {
 		_, _, _ = tg.DetectChatID(context.Background(), "123456:ABCDEF")
 	}
-	cancel2()
 	mu.Lock()
 	peak := maxInFlight
 	mu.Unlock()
+	cancel2()
+	<-done2
 	if peak > 1 {
 		t.Fatalf("concurrent getUpdates calls overlapped (maxInFlight=%d), risking 409 Conflict", peak)
 	}
