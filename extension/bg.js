@@ -1,3 +1,4 @@
+// SATOR Gate Chrome Extension. Copyright (C) 2026 SATOR (https://github.com/Sator9189), GPL-3.0.
 // Asks the SATOR Gate desktop app whether the VPN/IP is right, and pauses AI sites
 // when it isn't. Fail-closed across browser restarts and extension reloads:
 // persisted pause state lives in chrome.storage.local AND existing DNR rules are

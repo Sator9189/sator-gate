@@ -80,7 +80,10 @@ bash scripts/build-extension.sh
 * `dist/sator-gate-windows-amd64.zip` и `dist/sator-gate-windows-arm64.zip`
 * `dist/sator-gate-extension.zip` (расширение Chrome `1.2.0`)
 
-## Лицензия и атрибуция
+## Автор, лицензия и атрибуция
+
+Автор и поддержка: **SATOR** ([@Sator9189](https://github.com/Sator9189)). Copyright (C) 2026 SATOR.
+Соседний локальный инструмент для разработчиков: [SATOR Bridge](https://github.com/Sator9189/sator-bridge).
 
 Распространяется под лицензией **GNU General Public License v3.0** (`LICENSE`).
 Подробная атрибуция исходной открытой базы (коммит `e01c7c439bf06ba10118e7a0a05b1c445be0c535`) указана в файле `NOTICE`.
